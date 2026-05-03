@@ -127,6 +127,7 @@ def load_video_vae(
         base_channels=base_channels,
         latent_channels=latent_channels,
         temporal_downsample=temporal_downsample,
+        remove_down5_block6=bool(model_cfg.get("remove_down5_block6", cfg.get("remove_down5_block6", False))),
     )
     state = torch.load(checkpoint_path, map_location=device, weights_only=False)
     state_dict = state["model"] if isinstance(state, dict) and "model" in state else state

@@ -2,6 +2,7 @@
 """Visualize training metrics from a checkpoint."""
 
 import argparse
+import colorsys
 import hashlib
 import json
 import sys
@@ -56,6 +57,7 @@ HW_METRICS = {"gpu_mem_pct", "samples_per_sec", "steps_per_sec", "throughput_mb_
 ALWAYS_SKIP = {"type", "step", "frame_size", "elapsed_s", "error_buffer_size"}
 LOG_SCALE_PATTERNS = {"loss", "kl", "grad_norm"}
 MODEL_COLOR_PALETTE = list(plt.get_cmap("tab20").colors)
+COMPARE_COLOR_PALETTE = list(plt.get_cmap("tab10").colors)
 
 
 def _is_numeric_metric_value(value) -> bool:
@@ -65,6 +67,11 @@ def _is_numeric_metric_value(value) -> bool:
 def _is_lr_metric(name: str) -> bool:
     lower = name.lower()
     return lower == "lr" or lower.startswith("lr_") or lower.endswith("_lr") or "learning_rate" in lower
+
+
+def _is_effective_weight_metric(name: str) -> bool:
+    lower = name.lower()
+    return lower.startswith("effective_") and lower.endswith("_weight")
 
 
 def _use_log_scale(name: str) -> bool:
@@ -102,6 +109,22 @@ def _color_for_model(name: str, config: dict):
     return MODEL_COLOR_PALETTE[idx]
 
 
+def _fallback_compare_color(index: int):
+    hue = (index * 0.618033988749895) % 1.0
+    return colorsys.hsv_to_rgb(hue, 0.65, 0.85)
+
+
+def _build_compare_color_map(runs: list[tuple[str, list[dict], dict]]) -> dict[str, tuple[float, float, float]]:
+    keys = sorted({_model_color_key(run_name, config) for run_name, _, config in runs})
+    color_map: dict[str, tuple[float, float, float]] = {}
+    for idx, key in enumerate(keys):
+        if idx < len(COMPARE_COLOR_PALETTE):
+            color_map[key] = COMPARE_COLOR_PALETTE[idx]
+        else:
+            color_map[key] = _fallback_compare_color(idx - len(COMPARE_COLOR_PALETTE))
+    return color_map
+
+
 def _discover_metrics(
     all_entries: list[list[dict]],
     metric_names: list[str] | None,
@@ -122,6 +145,8 @@ def _discover_metrics(
     numeric = []
     for name in candidates:
         if not show_lr and _is_lr_metric(name):
+            continue
+        if _is_effective_weight_metric(name):
             continue
         for entries in all_entries:
             sample = next((m[name] for m in entries if name in m and _is_numeric_metric_value(m[name])), None)
@@ -242,12 +267,13 @@ def plot_compare(
 
     fig, axes = plt.subplots(rows, cols, figsize=(6 * cols, 4 * rows), squeeze=False)
     fig.suptitle(f"Comparing {len(runs)} runs", fontweight="bold")
+    compare_colors = _build_compare_color_map(runs)
 
     for idx, name in enumerate(numeric_metrics):
         ax = axes[idx // cols][idx % cols]
 
         for run_idx, (run_name, _, config) in enumerate(runs):
-            color = _color_for_model(run_name, config)
+            color = compare_colors[_model_color_key(run_name, config)]
             label = _make_label(run_name, config)
             train = all_train[run_idx]
             evals = all_evals[run_idx]

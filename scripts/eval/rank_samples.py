@@ -135,6 +135,7 @@ def _load_run_config(checkpoint_path: Path) -> dict:
 def _build_model_from_config(config: dict, num_colors: int, device: torch.device) -> VideoVAE:
     model_name = config.get("model_name", "")
     model_cfg = dict(config.get("model", {}))
+    data_cfg = dict(config.get("data", {}))
     normalized_model_name = model_name
     if model_name.endswith("video_vae") and model_name != "video_vae" and "_" in model_name:
         normalized_model_name = model_name.split("_", maxsplit=1)[-1]
@@ -150,6 +151,7 @@ def _build_model_from_config(config: dict, num_colors: int, device: torch.device
         base_channels=int(model_cfg.get("base_channels", config.get("base_channels", 64))),
         latent_channels=int(model_cfg.get("latent_channels", config.get("latent_channels", 64))),
         temporal_downsample=int(model_cfg.get("temporal_downsample", config.get("temporal_downsample", 0))),
+        remove_down5_block6=bool(model_cfg.get("remove_down5_block6", config.get("remove_down5_block6", False))),
         dropout=float(model_cfg.get("dropout", config.get("dropout", 0.0))),
     ).to(device)
     model.eval()

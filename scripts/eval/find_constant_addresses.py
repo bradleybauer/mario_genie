@@ -25,9 +25,14 @@ def find_constant_addresses():
         print("No recordings found in data/", file=sys.stderr)
         sys.exit(1)
 
-    ram = np.concatenate([r.ram for r in recordings])
-    has_wram = any(r.wram is not None for r in recordings)
-    wram = np.concatenate([r.wram for r in recordings if r.wram is not None]) if has_wram else None
+    ram_chunks = [r.ram for r in recordings if r.ram.shape[0] > 0]
+    if not ram_chunks:
+        print("No RAM frames found in any recording.", file=sys.stderr)
+        sys.exit(1)
+
+    ram = np.concatenate(ram_chunks)
+    wram_chunks = [r.wram for r in recordings if r.wram is not None and r.wram.shape[0] > 0]
+    wram = np.concatenate(wram_chunks) if wram_chunks else None
     total_frames = ram.shape[0]
 
     print(f"\n{'='*60}")

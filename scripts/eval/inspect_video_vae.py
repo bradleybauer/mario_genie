@@ -132,6 +132,7 @@ def _build_model(config: dict, device: torch.device) -> VideoVAE:
         base_channels=tcfg["base_channels"],
         latent_channels=tcfg["latent_channels"],
         temporal_downsample=tcfg.get("temporal_downsample", 0),
+        remove_down5_block6=bool(tcfg.get("remove_down5_block6", False)),
         dropout=0.0,
     )
     return model.to(device)

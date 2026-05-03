@@ -5,10 +5,12 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from accelerate import Accelerator
 from PIL import Image
 from torch.utils.data import DataLoader
 
+from src.models.auxiliary_heads import temporal_smoothness_loss
 from src.models.video_vae import VideoVAE
 from src.training.losses import focal_cross_entropy, spatial_weight_map, temporal_change_weight
 
@@ -132,14 +134,27 @@ def evaluate_video_vae(
     class_weight_hardness: float = 5.0,
     class_weight_temporal_ema: float = 0.0,
     temporal_change_boost: float = 0.0,
+    next_frame_predictor: torch.nn.Module | None = None,
+    next_frame_weight: float = 0.0,
+    temporal_smooth_weight: float = 0.0,
     accelerator: Accelerator | None = None,
     aggregate_losses: bool = False,
     autocast_enabled: bool = False,
     autocast_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[dict[str, float], tuple[torch.Tensor, torch.Tensor] | None]:
     model.eval()
+    aux_modules = [next_frame_predictor]
+    module_modes = [
+        (module, module.training)
+        for module in aux_modules
+        if isinstance(module, torch.nn.Module)
+    ]
+    for module, _was_training in module_modes:
+        module.eval()
     recon_losses: list[float] = []
     kl_losses: list[float] = []
+    next_frame_losses: list[float] = []
+    temporal_smooth_losses: list[float] = []
     preview: tuple[torch.Tensor, torch.Tensor] | None = None
     onehot_buffer: torch.Tensor | None = None
 
@@ -206,6 +221,16 @@ def evaluate_video_vae(
             kl_loss = VideoVAE.kl_loss(outputs.posterior_mean, outputs.posterior_logvar)
             recon_losses.append(recon_loss.item())
             kl_losses.append(kl_loss.item())
+            with autocast_context():
+                if next_frame_predictor is not None and next_frame_weight > 0:
+                    actions = batch["actions"].to(device, non_blocking=True)
+                    nf_pred, nf_target = next_frame_predictor(outputs.posterior_mean, actions)
+                    next_frame_loss = F.mse_loss(nf_pred, nf_target)
+                    next_frame_losses.append(next_frame_loss.item())
+
+                if temporal_smooth_weight > 0:
+                    temporal_loss = temporal_smoothness_loss(outputs.posterior_mean)
+                    temporal_smooth_losses.append(temporal_loss.item())
             if preview is None:
                 with autocast_context():
                     preview_out = model(model_input[:1], sample_posterior=False)
@@ -214,26 +239,53 @@ def evaluate_video_vae(
             del recon_logits, recon_targets, recon_loss, kl_loss, outputs, model_input, frames
 
     model.train()
+    for module, was_training in module_modes:
+        module.train(was_training)
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
     if not recon_losses:
-        return {"recon_loss": 0.0, "kl_loss": 0.0, "loss": 0.0}, preview
+        metrics = {"recon_loss": 0.0, "kl_loss": 0.0, "loss": 0.0}
+        if next_frame_predictor is not None:
+            metrics["next_frame_loss"] = 0.0
+        if temporal_smooth_weight > 0:
+            metrics["temporal_smooth_loss"] = 0.0
+        return metrics, preview
 
     mean_recon = float(np.mean(recon_losses))
     mean_kl = float(np.mean(kl_losses))
+    mean_next_frame = float(np.mean(next_frame_losses)) if next_frame_losses else 0.0
+    mean_temporal_smooth = float(np.mean(temporal_smooth_losses)) if temporal_smooth_losses else 0.0
     if aggregate_losses and accelerator is not None and accelerator.num_processes > 1:
         local_stats = torch.tensor(
-            [float(np.sum(recon_losses)), float(np.sum(kl_losses)), float(len(recon_losses))],
+            [
+                float(np.sum(recon_losses)),
+                float(np.sum(kl_losses)),
+                float(np.sum(next_frame_losses)),
+                float(np.sum(temporal_smooth_losses)),
+                float(len(recon_losses)),
+            ],
             device=device,
             dtype=torch.float64,
         )
         reduced_stats = accelerator.reduce(local_stats, reduction="sum")
-        denom = max(float(reduced_stats[2].item()), 1.0)
+        denom = max(float(reduced_stats[4].item()), 1.0)
         mean_recon = float(reduced_stats[0].item() / denom)
         mean_kl = float(reduced_stats[1].item() / denom)
-    return {
+        mean_next_frame = float(reduced_stats[2].item() / denom)
+        mean_temporal_smooth = float(reduced_stats[3].item() / denom)
+    metrics = {
         "recon_loss": mean_recon,
         "kl_loss": mean_kl,
-        "loss": mean_recon + kl_weight * mean_kl,
-    }, preview
+        "loss": (
+            mean_recon
+            + kl_weight * mean_kl
+            + next_frame_weight * mean_next_frame
+            + temporal_smooth_weight * mean_temporal_smooth
+        ),
+    }
+    if next_frame_predictor is not None:
+        metrics["next_frame_loss"] = mean_next_frame
+    if temporal_smooth_weight > 0:
+        metrics["temporal_smooth_loss"] = mean_temporal_smooth
+    return metrics, preview

@@ -1,12 +1,14 @@
-"""Video VAE with a fully learned symmetric encoder/decoder.
+"""Video VAE with a fully learned asymmetric encoder/decoder.
 
 Default spatial path: 5 learned 2x spatial downsamples for a total
 compression of 32x. On 224x224 inputs this produces a 7x7 latent grid.
+Optionally the deepest spatial stage can be removed, yielding a 14x14 latent
+grid instead.
 
 Temporal compression is configurable: 0 or 1 learned temporal downsamples. When
-enabled, the deepest encoder stage packs adjacent frame pairs before a causal
-conv, so the latent time length becomes ``ceil(T / 2)`` and the decoder upsamples
-time back to the original length during ``forward``.
+enabled, encoder downsample stage 4 packs adjacent frame pairs before a causal
+conv, so the latent time length becomes ``ceil(T / 2)`` and the decoder
+upsamples time back to the original length during ``forward``.
 """
 from __future__ import annotations
 
@@ -17,11 +19,28 @@ from einops import rearrange
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+
 def _num_groups(channels: int, preferred: int = 8) -> int:
     groups = min(preferred, channels)
     while groups > 1 and channels % groups != 0:
         groups -= 1
     return groups
+
+
+def _num_spatial_downsamples(*, remove_down5_block6: bool = False) -> int:
+    return 4 if remove_down5_block6 else 5
+
+
+def _downsampled_spatial_size(size: int, *, remove_down5_block6: bool = False) -> int:
+    for _ in range(_num_spatial_downsamples(remove_down5_block6=remove_down5_block6)):
+        size = (size + 1) // 2
+    return size
+
+
+VIDEO_VAE_FRAME_HEIGHT = 224
+VIDEO_VAE_FRAME_WIDTH = 224
+VIDEO_VAE_LATENT_HEIGHT = _downsampled_spatial_size(VIDEO_VAE_FRAME_HEIGHT)
+VIDEO_VAE_LATENT_WIDTH = _downsampled_spatial_size(VIDEO_VAE_FRAME_WIDTH)
 
 
 class FramewiseGroupNorm(nn.GroupNorm):
@@ -44,49 +63,6 @@ class VideoVAEOutput:
     latents: Tensor
 
 
-class SpatialPatchify(nn.Module):
-    def __init__(self, patch_size: int) -> None:
-        super().__init__()
-        self.patch_size = patch_size
-
-    def forward(self, x: Tensor) -> Tensor:
-        if x.ndim != 5:
-            raise ValueError(f"Expected video tensor with shape (B, C, T, H, W), got {tuple(x.shape)}")
-        h, w = x.shape[-2:]
-        if h % self.patch_size != 0 or w % self.patch_size != 0:
-            raise ValueError(
-                f"Input resolution {(h, w)} must be divisible by patch_size={self.patch_size}"
-            )
-        return rearrange(
-            x,
-            "b c t (h ph) (w pw) -> b (c ph pw) t h w",
-            ph=self.patch_size,
-            pw=self.patch_size,
-        )
-
-
-class SpatialUnpatchify(nn.Module):
-    def __init__(self, patch_size: int) -> None:
-        super().__init__()
-        self.patch_size = patch_size
-
-    def forward(self, x: Tensor, *, out_channels: int) -> Tensor:
-        if x.ndim != 5:
-            raise ValueError(f"Expected video tensor with shape (B, C, T, H, W), got {tuple(x.shape)}")
-        expected_channels = out_channels * self.patch_size * self.patch_size
-        if x.shape[1] != expected_channels:
-            raise ValueError(
-                f"Expected {expected_channels} channels for out_channels={out_channels}, got {x.shape[1]}"
-            )
-        return rearrange(
-            x,
-            "b (c ph pw) t h w -> b c t (h ph) (w pw)",
-            c=out_channels,
-            ph=self.patch_size,
-            pw=self.patch_size,
-        )
-
-
 class CausalConv3d(nn.Module):
     def __init__(
         self,
@@ -94,27 +70,33 @@ class CausalConv3d(nn.Module):
         out_channels: int,
         kernel_size: int | tuple[int, int, int] = 3,
         stride: int | tuple[int, int, int] = 1,
+        groups: int = 1,
         bias: bool = True,
+        pad_spatial: bool = True,
     ) -> None:
         super().__init__()
         if isinstance(kernel_size, int):
             kernel_size = (kernel_size, kernel_size, kernel_size)
         if isinstance(stride, int):
             stride = (stride, stride, stride)
+        if groups <= 0:
+            raise ValueError("groups must be > 0")
         self.kernel_size = kernel_size
+        self.pad_spatial = pad_spatial
         self.conv = nn.Conv3d(
             in_channels,
             out_channels,
             kernel_size=kernel_size,
             stride=stride,
             padding=0,
+            groups=groups,
             bias=bias,
         )
 
     def forward(self, x: Tensor) -> Tensor:
         pad_t = self.kernel_size[0] - 1
-        pad_h = self.kernel_size[1] // 2
-        pad_w = self.kernel_size[2] // 2
+        pad_h = self.kernel_size[1] // 2 if self.pad_spatial else 0
+        pad_w = self.kernel_size[2] // 2 if self.pad_spatial else 0
 
         if pad_t > 0:
             first_frame = x[:, :, :1].expand(-1, -1, pad_t, -1, -1)
@@ -125,8 +107,8 @@ class CausalConv3d(nn.Module):
 
     def forward_stream(self, x: Tensor, state: Tensor | None = None) -> tuple[Tensor, Tensor | None]:
         pad_t = self.kernel_size[0] - 1
-        pad_h = self.kernel_size[1] // 2
-        pad_w = self.kernel_size[2] // 2
+        pad_h = self.kernel_size[1] // 2 if self.pad_spatial else 0
+        pad_w = self.kernel_size[2] // 2 if self.pad_spatial else 0
 
         if pad_t > 0:
             if state is None:
@@ -268,13 +250,14 @@ class SpatialUpsample3D(nn.Module):
 
 
 class VideoVAE(nn.Module):
-    """Palette-aware 3D convolutional VAE with symmetric spatial hierarchy.
+    """Palette-aware 3D convolutional VAE with a wider decoder hierarchy.
 
     Encoder: learned stem -> 5 learned spatial downsamples -> latent
     Decoder: latent -> 5 learned upsamples -> full resolution logits
 
-    Spatial compression: 32x.
+    Spatial compression: 32x by default, or 16x with ``remove_down5_block6``.
     Temporal compression: 1x or 2x depending on ``temporal_downsample``.
+    Decoder width: 2x the encoder width at each mirrored stage.
     """
 
     def __init__(
@@ -284,6 +267,7 @@ class VideoVAE(nn.Module):
         base_channels: int = 24,
         latent_channels: int = 16,
         temporal_downsample: int = 0,
+        remove_down5_block6: bool = False,
         dropout: float = 0.01,
     ) -> None:
         super().__init__()
@@ -294,10 +278,17 @@ class VideoVAE(nn.Module):
         self.num_colors = num_colors
         self.latent_channels = latent_channels
         self.temporal_downsample = temporal_downsample
+        self.remove_down5_block6 = remove_down5_block6
 
         hidden_2 = base_channels * 2
         hidden_4 = base_channels * 4
         hidden_8 = base_channels * 8
+        encoder_projection_channels = latent_channels * 2
+        decoder_base_channels = base_channels * 2
+        decoder_hidden_4 = decoder_base_channels * 2
+        decoder_hidden_8 = decoder_base_channels * 4
+        decoder_hidden_16 = decoder_base_channels * 8
+        decoder_input_channels = latent_channels
 
         self.encoder_in = CausalConv3d(num_colors, base_channels, kernel_size=3)
         self.encoder_block1 = ResidualBlock3D(base_channels, dropout=dropout)
@@ -307,34 +298,42 @@ class VideoVAE(nn.Module):
         self.encoder_block3 = ResidualBlock3D(hidden_2, dropout=dropout)
         self.encoder_down3 = Downsample3D(hidden_2, hidden_4)
         self.encoder_block4 = ResidualBlock3D(hidden_4, dropout=dropout)
-        self.encoder_down4 = Downsample3D(hidden_4, hidden_8)
+        self.encoder_down4 = Downsample3D(hidden_4, hidden_8, downsample_time=temporal_downsample == 1)
         self.encoder_block5 = ResidualBlock3D(hidden_8, dropout=dropout)
-        self.encoder_down5 = Downsample3D(hidden_8, hidden_8, downsample_time=temporal_downsample == 1)
-        self.encoder_block6 = ResidualBlock3D(hidden_8, dropout=dropout)
+        if remove_down5_block6:
+            self.encoder_down5 = nn.Identity()
+            self.encoder_block6 = nn.Identity()
+        else:
+            self.encoder_down5 = Downsample3D(hidden_8, hidden_8)
+            self.encoder_block6 = ResidualBlock3D(hidden_8, dropout=dropout)
         self.encoder_mid = ResidualBlock3D(hidden_8, dropout=dropout)
-        self.encoder_out = nn.Conv3d(hidden_8, latent_channels * 2, kernel_size=1)
-
-        self.decoder_in = nn.Conv3d(latent_channels, hidden_8, kernel_size=1)
-        self.decoder_mid = ResidualBlock3D(hidden_8, dropout=dropout)
-        self.decoder_block6 = ResidualBlock3D(hidden_8, dropout=dropout)
-
-        self.decoder_up1 = SpatialUpsample3D(hidden_8, hidden_8, upsample_time=temporal_downsample == 1)
-        self.decoder_block5 = ResidualBlock3D(hidden_8, dropout=dropout)
-
-        self.decoder_up2 = SpatialUpsample3D(hidden_8, hidden_4)
-        self.decoder_block4 = ResidualBlock3D(hidden_4, dropout=dropout)
-
-        self.decoder_up3 = SpatialUpsample3D(hidden_4, hidden_2)
-        self.decoder_block3 = ResidualBlock3D(hidden_2, dropout=dropout)
-
-        self.decoder_up4 = SpatialUpsample3D(hidden_2, base_channels)
-        self.decoder_block2 = ResidualBlock3D(base_channels, dropout=dropout)
-
-        self.decoder_up5 = SpatialUpsample3D(base_channels, base_channels)
-        self.decoder_block1 = ResidualBlock3D(base_channels, dropout=dropout)
-
-        self.decoder_norm = FramewiseGroupNorm(_num_groups(base_channels), base_channels)
-        self.decoder_out = CausalConv3d(base_channels, num_colors, kernel_size=3)
+        self.encoder_out = nn.Conv3d(hidden_8, encoder_projection_channels, kernel_size=1)
+        self.decoder_in = nn.Conv3d(decoder_input_channels, decoder_hidden_16, kernel_size=1)
+        self.decoder_mid = ResidualBlock3D(decoder_hidden_16, dropout=dropout)
+        if remove_down5_block6:
+            self.decoder_block6 = nn.Identity()
+            self.decoder_up1 = nn.Identity()
+        else:
+            self.decoder_block6 = ResidualBlock3D(decoder_hidden_16, dropout=dropout)
+            self.decoder_up1 = SpatialUpsample3D(
+                decoder_hidden_16,
+                decoder_hidden_16,
+            )
+        self.decoder_block5 = ResidualBlock3D(decoder_hidden_16, dropout=dropout)
+        self.decoder_up2 = SpatialUpsample3D(
+            decoder_hidden_16,
+            decoder_hidden_8,
+            upsample_time=temporal_downsample == 1,
+        )
+        self.decoder_block4 = ResidualBlock3D(decoder_hidden_8, dropout=dropout)
+        self.decoder_up3 = SpatialUpsample3D(decoder_hidden_8, decoder_hidden_4)
+        self.decoder_block3 = ResidualBlock3D(decoder_hidden_4, dropout=dropout)
+        self.decoder_up4 = SpatialUpsample3D(decoder_hidden_4, decoder_base_channels)
+        self.decoder_block2 = ResidualBlock3D(decoder_base_channels, dropout=dropout)
+        self.decoder_up5 = SpatialUpsample3D(decoder_base_channels, decoder_base_channels)
+        self.decoder_block1 = ResidualBlock3D(decoder_base_channels, dropout=dropout)
+        self.decoder_norm = FramewiseGroupNorm(_num_groups(decoder_base_channels), decoder_base_channels)
+        self.decoder_out = CausalConv3d(decoder_base_channels, num_colors, kernel_size=3)
 
     @staticmethod
     def kl_loss(mean: Tensor, logvar: Tensor) -> Tensor:
@@ -359,6 +358,10 @@ class VideoVAE(nn.Module):
         )
 
     def encode(self, video: Tensor) -> tuple[Tensor, Tensor]:
+        assert video.shape[-2:] == (VIDEO_VAE_FRAME_HEIGHT, VIDEO_VAE_FRAME_WIDTH), (
+            f"Expected video frames {(VIDEO_VAE_FRAME_HEIGHT, VIDEO_VAE_FRAME_WIDTH)}, "
+            f"got {tuple(video.shape[-2:])}"
+        )
         x = self.encoder_in(video)
         x = self.encoder_block1(x)
         x = self.encoder_down1(x)
@@ -369,8 +372,9 @@ class VideoVAE(nn.Module):
         x = self.encoder_block4(x)
         x = self.encoder_down4(x)
         x = self.encoder_block5(x)
-        x = self.encoder_down5(x)
-        x = self.encoder_block6(x)
+        if not self.remove_down5_block6:
+            x = self.encoder_down5(x)
+            x = self.encoder_block6(x)
         x = self.encoder_mid(x)
         mean, logvar = self.encoder_out(x).chunk(2, dim=1)
         return mean, torch.clamp(logvar, min=-30.0, max=10.0)
@@ -390,6 +394,10 @@ class VideoVAE(nn.Module):
         This preserves causal convolution and temporal-packing state across
         chunk boundaries for the dense encoder path.
         """
+        assert video.shape[-2:] == (VIDEO_VAE_FRAME_HEIGHT, VIDEO_VAE_FRAME_WIDTH), (
+            f"Expected video frames {(VIDEO_VAE_FRAME_HEIGHT, VIDEO_VAE_FRAME_WIDTH)}, "
+            f"got {tuple(video.shape[-2:])}"
+        )
         state = {} if state is None else state
         x, encoder_in_state = self.encoder_in.forward_stream(video, state.get("encoder_in"))
 
@@ -402,7 +410,10 @@ class VideoVAE(nn.Module):
         x, encoder_block4_state = self.encoder_block4.forward_stream(x, state.get("encoder_block4"))
         x, encoder_down4_state = self.encoder_down4.forward_stream(x, state.get("encoder_down4"), final=final)
         x, encoder_block5_state = self.encoder_block5.forward_stream(x, state.get("encoder_block5"))
-        x, encoder_down5_state = self.encoder_down5.forward_stream(x, state.get("encoder_down5"), final=final)
+        if not self.remove_down5_block6:
+            x, encoder_down5_state = self.encoder_down5.forward_stream(x, state.get("encoder_down5"), final=final)
+        else:
+            encoder_down5_state = state.get("encoder_down5")
 
         next_state: dict[str, object] = {
             "encoder_in": encoder_in_state,
@@ -423,7 +434,10 @@ class VideoVAE(nn.Module):
             empty = x.new_empty((x.shape[0], self.latent_channels, 0, x.shape[3], x.shape[4]))
             return empty, empty, next_state
 
-        x, encoder_block6_state = self.encoder_block6.forward_stream(x, state.get("encoder_block6"))
+        if not self.remove_down5_block6:
+            x, encoder_block6_state = self.encoder_block6.forward_stream(x, state.get("encoder_block6"))
+        else:
+            encoder_block6_state = state.get("encoder_block6")
         x, encoder_mid_state = self.encoder_mid.forward_stream(x, state.get("encoder_mid"))
         mean, logvar = self.encoder_out(x).chunk(2, dim=1)
         next_state["encoder_block6"] = encoder_block6_state
@@ -439,8 +453,9 @@ class VideoVAE(nn.Module):
     def decode(self, latents: Tensor, *, output_shape: tuple[int, int, int] | None = None) -> Tensor:
         x = self.decoder_in(latents)
         x = self.decoder_mid(x)
-        x = self.decoder_block6(x)
-        x = self.decoder_up1(x)
+        if not self.remove_down5_block6:
+            x = self.decoder_block6(x)
+            x = self.decoder_up1(x)
         x = self.decoder_block5(x)
         x = self.decoder_up2(x)
         x = self.decoder_block4(x)

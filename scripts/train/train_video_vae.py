@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train the Video VAE (symmetric 7x7-latent architecture)."""
+"""Train the Video VAE."""
 from __future__ import annotations
 
 import argparse
@@ -27,14 +27,11 @@ from src.models.gan_discriminator import build_palette_discriminator, count_trai
 from src.data.video_frames import SUPPORTED_FRAME_SIZES
 from src.training.gan_training import LeCAMEMA, hinge_discriminator_loss, hinge_generator_loss, set_requires_grad
 from src.training.losses import focal_cross_entropy, softened_inverse_frequency_weights, spatial_weight_map, temporal_change_weight
-from src.models.video_vae import VideoVAE
+from src.models.video_vae import VideoVAE, _downsampled_spatial_size
 from src.models.auxiliary_heads import (
     NextFramePredictor,
-    RAMAlignmentHead,
-    load_frozen_ram_vae,
     temporal_smoothness_loss,
 )
-from src.models.ram_vae import RAMVAE
 from src.data.normalized_dataset import NormalizedSequenceDataset, load_palette_tensor
 from src.training.palette_video_vae_training import (
     apply_palette_index_augmentation,
@@ -79,11 +76,11 @@ console = Console()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train the Video VAE (symmetric 7x7-latent architecture).")
+    parser = argparse.ArgumentParser(description="Train the Video VAE.")
     parser.add_argument("--data-dir", type=str, default="data/normalized")
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default=None)
-    parser.add_argument("--clip-frames", type=int, default=16)
+    parser.add_argument("--clip-frames", type=int, default=256)
     parser.add_argument(
         "--frame-size",
         type=int,
@@ -91,7 +88,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=SUPPORTED_FRAME_SIZES,
         help="Output frame size used for training and eval previews.",
     )
-    parser.add_argument("--batch-size", type=int, default=24)
+    parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument(
         "--gradient-accumulation-steps",
         type=int,
@@ -101,7 +98,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=min(os.cpu_count() or 1, 16))
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--warmup-steps", type=int, default=2000, help="Linear warmup from 0 to --lr over this many steps (default: 2000)")
-    parser.add_argument("--kl-weight", type=float, default=5e-4, help="Weight for KL divergence loss term.")
+    parser.add_argument("--kl-weight", type=float, default=1e-2, help="Weight for KL divergence loss term.")
+    parser.add_argument(
+        "--aux-loss-schedule",
+        type=str,
+        default="linear-warmup",
+        choices=["constant", "linear-warmup"],
+        help="Shared scheduler for KL and all auxiliary loss weights.",
+    )
+    parser.add_argument(
+        "--aux-loss-warmup-steps",
+        type=int,
+        default=100000,
+        help="Number of steps to linearly ramp the shared aux-loss scale to 1.0.",
+    )
+    parser.add_argument(
+        "--aux-loss-start-scale",
+        type=float,
+        default=0.1,
+        help="Starting scale for --aux-loss-schedule linear-warmup.",
+    )
     parser.add_argument("--max-steps", type=int, required=True)
     parser.add_argument("--eval-samples", type=int, default=1024)
     parser.add_argument(
@@ -120,7 +136,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Gradient clipping norm. Set <= 0 to disable clipping.",
     )
     parser.add_argument("--base-channels", type=int, default=24)
-    parser.add_argument("--latent-channels", type=int, default=16)
+    parser.add_argument("--latent-channels", type=int, default=32)
     parser.add_argument(
         "--dropout",
         type=float,
@@ -133,6 +149,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=1,
         choices=[0, 1],
         help="Number of temporal downsamples in the VAE bottleneck (0 or 1).",
+    )
+    parser.add_argument(
+        "--remove-down5-block6",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Remove the deepest spatial stage (encoder down5/block6 and mirrored decoder block6/up1).",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -166,7 +188,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--use-class-weights",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="Enable class-weighted reconstruction loss using distribution JSON from --data-dir.",
     )
     parser.add_argument(
@@ -231,7 +253,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--gan-weight",
         type=float,
-        default=0.1,
+        default=0.01,
         help="Generator adversarial loss weight.",
     )
     parser.add_argument(
@@ -254,6 +276,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Discriminator size preset.",
     )
     parser.add_argument(
+        "--gan-hard-fake",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Feed the discriminator straight-through argmax fake clips instead of raw softmax probabilities.",
+    )
+    parser.add_argument(
+        "--gan-label-smoothing",
+        type=float,
+        default=0.01,
+        help="Uniform smoothing applied to both real and fake discriminator inputs (0=disabled).",
+    )
+    parser.add_argument(
         "--use-lecam",
         action="store_true",
         help="Enable LeCAM regularization for discriminator stabilization.",
@@ -274,7 +308,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--next-frame-weight",
         type=float,
-        default=0.1,
+        default=0.0,
         help="Weight for next-frame latent prediction loss (0=disabled).",
     )
     parser.add_argument(
@@ -282,18 +316,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=0.01,
         help="Weight for temporal smoothness loss (0=disabled).",
-    )
-    parser.add_argument(
-        "--ram-align-weight",
-        type=float,
-        default=0,
-        help="Weight for RAM alignment loss (0=disabled).",
-    )
-    parser.add_argument(
-        "--ram-vae-checkpoint",
-        type=str,
-        default=None,
-        help="Path to frozen RAM VAE checkpoint (required when --ram-align-weight > 0).",
     )
     parser.add_argument("--num-actions", type=int, default=42,
                         help="Number of discrete actions for next-frame predictor embedding.")
@@ -305,7 +327,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume-from", type=str, default=None)
     add_resume_scheduler_args(parser, default_tail_final_lr_scale=0.25)
     add_mlflow_args(parser)
-    args = parser.parse_args(argv)
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    removed_flags = {
+        "--global-mixing",
+        "--no-global-mixing",
+        "--global-mixing-mode",
+        "--global-mixing-hidden-channels",
+    }
+    used_removed_flags = [flag for flag in raw_argv if flag in removed_flags]
+    if used_removed_flags:
+        parser.error(
+            "Removed arguments: "
+            + ", ".join(used_removed_flags)
+        )
+    args = parser.parse_args(raw_argv)
     try:
         args.mlflow_tags = parse_mlflow_tags(args.mlflow_tag)
     except ValueError as exc:
@@ -318,14 +353,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--gradient-accumulation-steps must be >= 1")
     if args.max_grad_norm < 0:
         parser.error("--max-grad-norm must be >= 0")
+    if args.aux_loss_warmup_steps < 0:
+        parser.error("--aux-loss-warmup-steps must be >= 0")
+    if not (0.0 <= args.aux_loss_start_scale <= 1.0):
+        parser.error("--aux-loss-start-scale must be in [0, 1]")
     if not (0.0 <= args.palette_aug_sample_prob <= 1.0):
         parser.error("--palette-aug-sample-prob must be in [0, 1]")
     if not (0.0 <= args.palette_aug_prob <= 1.0):
         parser.error("--palette-aug-prob must be in [0, 1]")
     if not (0.0 <= args.dropout < 1.0):
         parser.error("--dropout must be in [0, 1)")
-    if args.ram_align_weight > 0 and args.ram_vae_checkpoint is None:
-        parser.error("--ram-vae-checkpoint is required when --ram-align-weight > 0")
+    if not (0.0 <= args.gan_label_smoothing < 1.0):
+        parser.error("--gan-label-smoothing must be in [0, 1)")
     validate_resume_scheduler_args(parser, args)
     return args
 
@@ -405,6 +444,40 @@ def load_palette_probabilities(
     return probs.to(device)
 
 
+def auxiliary_loss_scale(
+    step: int,
+    *,
+    schedule: str,
+    warmup_steps: int,
+    start_scale: float,
+) -> float:
+    if schedule == "constant" or warmup_steps <= 0:
+        return 1.0
+    if schedule != "linear-warmup":
+        raise ValueError(f"Unsupported auxiliary loss schedule: {schedule}")
+    if warmup_steps <= 1:
+        return 1.0
+    progress = min(max(float(step) / float(warmup_steps - 1), 0.0), 1.0)
+    return float(start_scale + (1.0 - start_scale) * progress)
+
+
+def straight_through_hard_palette_video(logits: torch.Tensor) -> torch.Tensor:
+    probs = logits.softmax(dim=1)
+    hard_indices = probs.argmax(dim=1)
+    hard = F.one_hot(hard_indices, num_classes=logits.shape[1]).movedim(-1, 1).to(dtype=probs.dtype)
+    return probs + (hard - probs).detach()
+
+
+def smooth_palette_video_for_discriminator(video: torch.Tensor, *, smoothing: float) -> torch.Tensor:
+    if smoothing <= 0.0:
+        return video
+    if not (0.0 <= smoothing < 1.0):
+        raise ValueError("smoothing must be in [0, 1)")
+    keep_prob = video.new_tensor(1.0 - smoothing)
+    uniform_prob = video.new_tensor(smoothing / video.shape[1])
+    return video * keep_prob + uniform_prob
+
+
 def save_training_state(
     path: Path,
     *,
@@ -420,7 +493,6 @@ def save_training_state(
     discriminator_optimizer: torch.optim.Optimizer | None = None,
     lecam_ema: LeCAMEMA | None = None,
     next_frame_predictor: torch.nn.Module | None = None,
-    ram_align_head: torch.nn.Module | None = None,
 ) -> None:
     model_state = get_model_state_dict(model, accelerator=accelerator)
     state = {
@@ -439,8 +511,6 @@ def save_training_state(
             state["lecam_ema"] = lecam_ema.state_dict()
     if next_frame_predictor is not None:
         state["next_frame_predictor"] = next_frame_predictor.state_dict()
-    if ram_align_head is not None:
-        state["ram_align_head"] = ram_align_head.state_dict()
     torch.save(state, path)
 
 
@@ -483,7 +553,6 @@ def _format_resume_optimizer_mismatch(
     checkpoint: dict[str, object],
     args: argparse.Namespace,
     next_frame_predictor: torch.nn.Module | None,
-    ram_align_head: torch.nn.Module | None,
 ) -> str:
     current_sizes = _optimizer_group_sizes(optimizer.state_dict())
     checkpoint_sizes = _optimizer_group_sizes(checkpoint.get("optimizer"))
@@ -497,35 +566,35 @@ def _format_resume_optimizer_mismatch(
     ]
 
     current_has_nfp = next_frame_predictor is not None
-    current_has_ram = ram_align_head is not None
     checkpoint_has_nfp = "next_frame_predictor" in checkpoint
-    checkpoint_has_ram = "ram_align_head" in checkpoint
     checkpoint_has_gan = "discriminator_optimizer" in checkpoint
     lines.append(
         "Current features: "
         f"use_gan={bool(args.use_gan)}, "
         f"next_frame_head={current_has_nfp}, "
-        f"ram_align_head={current_has_ram}, "
         f"base_channels={int(args.base_channels)}, "
         f"latent_channels={int(args.latent_channels)}, "
-        f"temporal_downsample={int(args.temporal_downsample)}"
+        f"temporal_downsample={int(args.temporal_downsample)}, "
+        f"remove_down5_block6={bool(args.remove_down5_block6)}"
     )
     lines.append(
         "Checkpoint state keys: "
         f"has_discriminator_optimizer={checkpoint_has_gan}, "
-        f"has_next_frame_predictor={checkpoint_has_nfp}, "
-        f"has_ram_align_head={checkpoint_has_ram}"
+        f"has_next_frame_predictor={checkpoint_has_nfp}"
     )
 
     training_cfg, cfg_path = _load_resume_training_config(resume_from)
     if training_cfg is not None:
         tracked_keys = [
             "use_gan",
+            "aux_loss_schedule",
+            "aux_loss_warmup_steps",
+            "aux_loss_start_scale",
             "next_frame_weight",
-            "ram_align_weight",
             "base_channels",
             "latent_channels",
             "temporal_downsample",
+            "remove_down5_block6",
             "num_actions",
             "action_embed_dim",
             "next_frame_hidden_dim",
@@ -629,7 +698,14 @@ def main() -> None:
 
     eval_batch_size = args.eval_batch_size or args.batch_size
     use_aux_actions = args.next_frame_weight > 0
-    use_aux_ram = args.ram_align_weight > 0
+    aux_loss_terms_enabled = any(
+        weight > 0
+        for weight in (
+            args.kl_weight,
+            args.next_frame_weight,
+            args.temporal_smooth_weight,
+        )
+    )
 
     def build_data_for_frame_size(
         frame_size: int,
@@ -657,7 +733,6 @@ def main() -> None:
                 clip_frames=args.clip_frames,
                 frame_size=frame_size,
                 include_actions=use_aux_actions,
-                include_ram=use_aux_ram,
                 num_workers=args.num_workers,
                 system_info=system_info,
             )
@@ -780,6 +855,7 @@ def main() -> None:
         base_channels=args.base_channels,
         latent_channels=args.latent_channels,
         temporal_downsample=args.temporal_downsample,
+        remove_down5_block6=args.remove_down5_block6,
         dropout=args.dropout,
     ).to(device)
     discriminator = None
@@ -800,16 +876,24 @@ def main() -> None:
                 f"({discriminator_num_parameters:,} params), "
                 f"gan_weight={args.gan_weight}, gan_lr={args.gan_lr:.2e}, "
                 f"gan_start_step={args.gan_start_step}, "
+                f"fake_input={'st-argmax' if args.gan_hard_fake else 'softmax'}, "
+                f"label_smoothing={args.gan_label_smoothing:.3f}, "
                 f"lecam={'on' if args.use_lecam else 'off'}"
             )
 
     # --- Auxiliary heads ---
     next_frame_predictor: NextFramePredictor | None = None
-    ram_align_head: RAMAlignmentHead | None = None
-    frozen_ram_vae: RAMVAE | None = None
     if use_aux_actions:
         next_frame_predictor = NextFramePredictor(
             latent_dim=args.latent_channels,
+            latent_height=_downsampled_spatial_size(
+                frame_height,
+                remove_down5_block6=args.remove_down5_block6,
+            ),
+            latent_width=_downsampled_spatial_size(
+                frame_width,
+                remove_down5_block6=args.remove_down5_block6,
+            ),
             num_actions=args.num_actions,
             action_embed_dim=args.action_embed_dim,
             hidden_dim=args.next_frame_hidden_dim,
@@ -820,22 +904,17 @@ def main() -> None:
                 f"[aux] Next-frame predictor enabled ({nfp_params:,} params), "
                 f"weight={args.next_frame_weight}"
             )
-    if use_aux_ram:
-        frozen_ram_vae = load_frozen_ram_vae(
-            args.ram_vae_checkpoint, args.data_dir, device=device,
-        )
-        ram_align_head = RAMAlignmentHead(
-            video_latent_dim=args.latent_channels,
-            ram_latent_dim=frozen_ram_vae.latent_dim,
-        ).to(device)
-        if is_main_process:
-            rah_params = sum(p.numel() for p in ram_align_head.parameters())
-            console.print(
-                f"[aux] RAM alignment enabled ({rah_params:,} params), "
-                f"weight={args.ram_align_weight}"
-            )
     if args.temporal_smooth_weight > 0 and is_main_process:
         console.print(f"[aux] Temporal smoothness enabled, weight={args.temporal_smooth_weight}")
+    if aux_loss_terms_enabled and is_main_process:
+        if args.aux_loss_schedule == "constant":
+            console.print("[aux-scheduler] Constant scale=1.0 for KL and auxiliary losses")
+        else:
+            console.print(
+                "[aux-scheduler] Linear warmup for KL and auxiliary losses: "
+                f"start_scale={args.aux_loss_start_scale:.3f}, "
+                f"warmup_steps={args.aux_loss_warmup_steps}"
+            )
 
     # Compilation strategy:
     # - Single-GPU: compile here before accelerator.prepare().
@@ -864,8 +943,6 @@ def main() -> None:
     all_params = list(model.parameters())
     if next_frame_predictor is not None:
         all_params += list(next_frame_predictor.parameters())
-    if ram_align_head is not None:
-        all_params += list(ram_align_head.parameters())
     optimizer = AdamW(all_params, lr=args.lr)
     if discriminator is not None:
         discriminator_optimizer = AdamW(discriminator.parameters(), lr=args.gan_lr)
@@ -895,7 +972,6 @@ def main() -> None:
                     checkpoint=checkpoint,
                     args=args,
                     next_frame_predictor=next_frame_predictor,
-                    ram_align_head=ram_align_head,
                 )
             ) from exc
         if args.use_gan and discriminator is not None and discriminator_optimizer is not None:
@@ -924,8 +1000,6 @@ def main() -> None:
                         console.print("[resume] Checkpoint has no LeCAM EMA state; LeCAM EMA resets.")
         if next_frame_predictor is not None and "next_frame_predictor" in checkpoint:
             next_frame_predictor.load_state_dict(checkpoint["next_frame_predictor"])
-        if ram_align_head is not None and "ram_align_head" in checkpoint:
-            ram_align_head.load_state_dict(checkpoint["ram_align_head"])
         best_eval = float(checkpoint.get("best_eval", float("inf")))
         metrics = list(checkpoint.get("metrics", []))
         scheduler_setup = configure_resume_scheduler(
@@ -1002,10 +1076,10 @@ def main() -> None:
             "base_channels": int(args.base_channels),
             "latent_channels": int(args.latent_channels),
             "temporal_downsample": int(args.temporal_downsample),
+            "remove_down5_block6": bool(args.remove_down5_block6),
             "dropout": float(args.dropout),
             "next_frame_weight": float(args.next_frame_weight),
             "temporal_smooth_weight": float(args.temporal_smooth_weight),
-            "ram_align_weight": float(args.ram_align_weight),
         },
     )
     mlflow_run = MLflowRun.create(
@@ -1051,6 +1125,15 @@ def main() -> None:
         train_task = progress.add_task("Training", total=total_train_steps, status="")
         onehot_buffer: torch.Tensor | None = None
         for step in range(start_step, args.max_steps):
+            aux_scale = auxiliary_loss_scale(
+                step,
+                schedule=args.aux_loss_schedule,
+                warmup_steps=args.aux_loss_warmup_steps,
+                start_scale=args.aux_loss_start_scale,
+            )
+            effective_kl_weight = args.kl_weight * aux_scale
+            effective_next_frame_weight = args.next_frame_weight * aux_scale
+            effective_temporal_smooth_weight = args.temporal_smooth_weight * aux_scale
             gan_active = args.use_gan and step >= args.gan_start_step
             gan_discr_loss_value = 0.0
             gan_gen_loss_value = 0.0
@@ -1059,7 +1142,6 @@ def main() -> None:
             gan_lecam_reg_value = 0.0
             next_frame_loss_value = 0.0
             temporal_smooth_loss_value = 0.0
-            ram_align_loss_value = 0.0
 
             # Accumulators for logging (averaged across micro-steps).
             accum_steps = args.gradient_accumulation_steps
@@ -1068,7 +1150,6 @@ def main() -> None:
             accum_kl_sum = 0.0
             accum_nf_sum = 0.0
             accum_ts_sum = 0.0
-            accum_ram_sum = 0.0
             accum_gen_adv_sum = 0.0
             grad_norm = 0.0
             fake_video_detached = None
@@ -1143,26 +1224,19 @@ def main() -> None:
                         pixel_weight=pixel_weight,
                     )
                     kl_loss = VideoVAE.kl_loss(outputs.posterior_mean.float(), outputs.posterior_logvar.float())
-                    loss = recon_loss + args.kl_weight * kl_loss
+                    loss = recon_loss + effective_kl_weight * kl_loss
 
                     # --- Auxiliary losses ---
                     with accelerator.autocast():
-                        if next_frame_predictor is not None:
+                        if next_frame_predictor is not None and effective_next_frame_weight > 0:
                             actions = batch["actions"].to(device, non_blocking=True)
                             nf_pred, nf_target = next_frame_predictor(outputs.posterior_mean, actions)
                             next_frame_loss = F.mse_loss(nf_pred, nf_target)
-                            loss = loss + args.next_frame_weight * next_frame_loss
+                            loss = loss + effective_next_frame_weight * next_frame_loss
 
-                        if args.temporal_smooth_weight > 0:
+                        if effective_temporal_smooth_weight > 0:
                             temporal_loss = temporal_smoothness_loss(outputs.posterior_mean)
-                            loss = loss + args.temporal_smooth_weight * temporal_loss
-
-                        if ram_align_head is not None and frozen_ram_vae is not None:
-                            ram = batch["ram"].to(device, non_blocking=True)
-                            with torch.no_grad():
-                                ram_mean, _ = frozen_ram_vae.encode(ram)
-                            ram_loss = ram_align_head.loss(outputs.posterior_mean, ram_mean)
-                            loss = loss + args.ram_align_weight * ram_loss
+                            loss = loss + effective_temporal_smooth_weight * temporal_loss
 
                     # GAN generator adversarial loss.
                     if gan_active and discriminator is not None:
@@ -1173,9 +1247,20 @@ def main() -> None:
                             out=onehot_buffer,
                         )
                         onehot_buffer = discriminator_real_inputs
+                        discriminator_real_inputs = smooth_palette_video_for_discriminator(
+                            discriminator_real_inputs,
+                            smoothing=args.gan_label_smoothing,
+                        )
                         set_requires_grad(discriminator, False)
                         with accelerator.autocast():
-                            fake_video = outputs.logits.softmax(dim=1)
+                            if args.gan_hard_fake:
+                                fake_video = straight_through_hard_palette_video(outputs.logits)
+                            else:
+                                fake_video = outputs.logits.softmax(dim=1)
+                            fake_video = smooth_palette_video_for_discriminator(
+                                fake_video,
+                                smoothing=args.gan_label_smoothing,
+                            )
                             gen_adv_loss = hinge_generator_loss(discriminator(fake_video))
                         fake_video_detached = fake_video.detach()
                         loss = loss + args.gan_weight * gen_adv_loss
@@ -1195,12 +1280,10 @@ def main() -> None:
                 accum_loss_sum += loss.item()
                 accum_recon_sum += recon_loss.item()
                 accum_kl_sum += kl_loss.item()
-                if next_frame_predictor is not None:
+                if next_frame_predictor is not None and effective_next_frame_weight > 0:
                     accum_nf_sum += next_frame_loss.item()  # type: ignore[possibly-undefined]
-                if args.temporal_smooth_weight > 0:
+                if effective_temporal_smooth_weight > 0:
                     accum_ts_sum += temporal_loss.item()  # type: ignore[possibly-undefined]
-                if ram_align_head is not None:
-                    accum_ram_sum += ram_loss.item()  # type: ignore[possibly-undefined]
 
                 del outputs, recon_logits, recon_targets, target_frames
 
@@ -1213,7 +1296,6 @@ def main() -> None:
             avg_kl = accum_kl_sum / accum_steps
             next_frame_loss_value = accum_nf_sum / accum_steps
             temporal_smooth_loss_value = accum_ts_sum / accum_steps
-            ram_align_loss_value = accum_ram_sum / accum_steps
             gan_gen_loss_value = accum_gen_adv_sum / accum_steps
 
             # GAN discriminator step (once per optimizer step, using last micro-batch data).
@@ -1253,6 +1335,8 @@ def main() -> None:
                     f"gnorm={grad_norm:.2f} "
                     f"samp/s={samples_per_second:.0f} step/s={steps_per_second:.2f}"
                 )
+                if aux_loss_terms_enabled:
+                    status += f" aux={aux_scale:.3f}"
                 stats = gpu_stats(device)
                 if "gpu_util_pct" in stats:
                     status += f" gpu={stats['gpu_util_pct']:.0f}%"
@@ -1270,8 +1354,6 @@ def main() -> None:
                     status += f" nf={next_frame_loss_value:.4f}"
                 if args.temporal_smooth_weight > 0:
                     status += f" ts={temporal_smooth_loss_value:.4f}"
-                if ram_align_head is not None:
-                    status += f" ram={ram_align_loss_value:.4f}"
 
                 advance_progress(progress, train_task, status=status)
 
@@ -1291,6 +1373,8 @@ def main() -> None:
                     "kl_loss": avg_kl,
                     "grad_norm": grad_norm,
                     "lr": float(scheduler.get_last_lr()[0]),
+                    "aux_loss_scale": aux_scale,
+                    "effective_kl_weight": effective_kl_weight,
                     "samples_per_sec": round(samples_per_second, 1),
                     "steps_per_sec": round(steps_per_second, 2),
                 }
@@ -1310,10 +1394,10 @@ def main() -> None:
                         train_row["gan_lecam_reg"] = gan_lecam_reg_value
                 if next_frame_predictor is not None:
                     train_row["next_frame_loss"] = next_frame_loss_value
+                    train_row["effective_next_frame_weight"] = effective_next_frame_weight
                 if args.temporal_smooth_weight > 0:
                     train_row["temporal_smooth_loss"] = temporal_smooth_loss_value
-                if ram_align_head is not None:
-                    train_row["ram_align_loss"] = ram_align_loss_value
+                    train_row["effective_temporal_smooth_weight"] = effective_temporal_smooth_weight
                 metrics.append(train_row)
                 mlflow_run.log_metrics(train_row)
 
@@ -1364,7 +1448,7 @@ def main() -> None:
                         eval_loader,
                         device=device,
                         num_colors=num_colors,
-                        kl_weight=args.kl_weight,
+                        kl_weight=effective_kl_weight,
                         onehot_dtype=onehot_dtype,
                         focal_gamma=args.focal_gamma,
                         class_weight=class_weight,
@@ -1372,6 +1456,9 @@ def main() -> None:
                         class_weight_hardness=args.class_weight_hardness,
                         class_weight_temporal_ema=args.class_weight_temporal_ema,
                         temporal_change_boost=args.temporal_change_boost,
+                        next_frame_predictor=next_frame_predictor,
+                        next_frame_weight=effective_next_frame_weight,
+                        temporal_smooth_weight=effective_temporal_smooth_weight,
                         accelerator=accelerator,
                         aggregate_losses=True,
                     )
@@ -1387,7 +1474,13 @@ def main() -> None:
                         eval_metrics["step"] = step
                         eval_metrics["frame_size"] = int(current_frame_size)
                         eval_metrics["lr"] = float(scheduler.get_last_lr()[0])
+                        eval_metrics["aux_loss_scale"] = aux_scale
+                        eval_metrics["effective_kl_weight"] = effective_kl_weight
                         eval_metrics["train_grad_norm"] = grad_norm
+                        if next_frame_predictor is not None:
+                            eval_metrics["effective_next_frame_weight"] = effective_next_frame_weight
+                        if args.temporal_smooth_weight > 0:
+                            eval_metrics["effective_temporal_smooth_weight"] = effective_temporal_smooth_weight
                         metrics.append(eval_metrics)
                         mlflow_run.log_metrics(eval_metrics)
                         save_metrics_json(output_dir / "metrics.json", metrics)
@@ -1445,7 +1538,6 @@ def main() -> None:
                                 discriminator_optimizer=discriminator_optimizer,
                                 lecam_ema=lecam_ema,
                                 next_frame_predictor=next_frame_predictor,
-                                ram_align_head=ram_align_head,
                             )
                             eval_line += f" | best={best_eval:.6f}"
 
@@ -1473,7 +1565,6 @@ def main() -> None:
                     discriminator_optimizer=discriminator_optimizer,
                     lecam_ema=lecam_ema,
                     next_frame_predictor=next_frame_predictor,
-                    ram_align_head=ram_align_head,
                 )
 
             if eval_line is not None and is_main_process:

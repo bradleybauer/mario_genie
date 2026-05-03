@@ -23,6 +23,8 @@ H, W = 7, 7       # spatial latent size
 T_INPUT = 19       # input frames (clip_frames=16 + context_frames=3)
 NUM_ACTIONS = 42
 RAM_DIM = 32
+PROJECTED_C = C // 2
+FLATTENED_PROJECTED_DIM = PROJECTED_C * H * W
 
 
 @pytest.fixture
@@ -83,13 +85,23 @@ class TestAlignRamToLatentTime:
 
 class TestNextFramePredictor:
     def test_output_shapes(self, posterior_mean: torch.Tensor, actions: torch.Tensor) -> None:
-        predictor = NextFramePredictor(latent_dim=C, num_actions=NUM_ACTIONS)
+        predictor = NextFramePredictor(
+            latent_dim=C,
+            latent_height=H,
+            latent_width=W,
+            num_actions=NUM_ACTIONS,
+        )
         preds, targets = predictor(posterior_mean, actions)
-        assert preds.shape == (B, T_LAT - 1, C)
-        assert targets.shape == (B, T_LAT - 1, C)
+        assert preds.shape == (B, T_LAT - 1, FLATTENED_PROJECTED_DIM)
+        assert targets.shape == (B, T_LAT - 1, FLATTENED_PROJECTED_DIM)
 
     def test_gradient_flows_to_encoder(self, posterior_mean: torch.Tensor, actions: torch.Tensor) -> None:
-        predictor = NextFramePredictor(latent_dim=C, num_actions=NUM_ACTIONS)
+        predictor = NextFramePredictor(
+            latent_dim=C,
+            latent_height=H,
+            latent_width=W,
+            num_actions=NUM_ACTIONS,
+        )
         preds, targets = predictor(posterior_mean, actions)
         loss = torch.nn.functional.mse_loss(preds, targets)
         loss.backward()
@@ -97,7 +109,12 @@ class TestNextFramePredictor:
         assert posterior_mean.grad.abs().sum() > 0
 
     def test_loss_is_scalar(self, posterior_mean: torch.Tensor, actions: torch.Tensor) -> None:
-        predictor = NextFramePredictor(latent_dim=C, num_actions=NUM_ACTIONS)
+        predictor = NextFramePredictor(
+            latent_dim=C,
+            latent_height=H,
+            latent_width=W,
+            num_actions=NUM_ACTIONS,
+        )
         preds, targets = predictor(posterior_mean, actions)
         loss = torch.nn.functional.mse_loss(preds, targets)
         assert loss.ndim == 0

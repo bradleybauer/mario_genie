@@ -472,6 +472,7 @@ def main() -> None:
     base_channels = args.base_channels or int(config_model.get("base_channels", config.get("base_channels", 64)))
     latent_channels = args.latent_channels or int(config_model.get("latent_channels", config.get("latent_channels", 64)))
     temporal_downsample = int(config_model.get("temporal_downsample", config.get("temporal_downsample", 0)))
+    remove_down5_block6 = bool(config_model.get("remove_down5_block6", config.get("remove_down5_block6", False)))
     frame_height = int(args.frame_size or config_data.get("frame_height", CANONICAL_FRAME_HEIGHT))
     frame_width = int(args.frame_size or config_data.get("frame_width", CANONICAL_FRAME_WIDTH))
 
@@ -497,6 +498,7 @@ def main() -> None:
         base_channels=base_channels,
         latent_channels=latent_channels,
         temporal_downsample=temporal_downsample,
+        remove_down5_block6=remove_down5_block6,
     ).to(device)
 
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)

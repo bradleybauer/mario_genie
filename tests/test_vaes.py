@@ -47,14 +47,14 @@ def _encode_stream_in_chunks(
 
 def test_video_vae_preserves_video_shape() -> None:
     model = VideoVAE(num_colors=8, base_channels=8, latent_channels=4)
-    video = torch.randn(2, 8, 4, 32, 32)
+    video = torch.randn(1, 8, 4, 224, 224)
 
     output = model(video, sample_posterior=False)
 
     assert output.logits.shape == video.shape
-    assert output.posterior_mean.shape == (2, 4, 4, 1, 1)
-    assert output.posterior_logvar.shape == (2, 4, 4, 1, 1)
-    assert output.latents.shape == (2, 4, 4, 1, 1)
+    assert output.posterior_mean.shape == (1, 4, 4, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 4, 7, 7)
+    assert output.latents.shape == (1, 4, 4, 7, 7)
 
 
 def test_video_vae_temporal_downsample_preserves_output_shape() -> None:
@@ -64,14 +64,21 @@ def test_video_vae_temporal_downsample_preserves_output_shape() -> None:
         latent_channels=4,
         temporal_downsample=1,
     )
-    video = torch.randn(2, 8, 5, 32, 32)
+    video = torch.randn(1, 8, 5, 224, 224)
 
     output = model(video, sample_posterior=False)
 
     assert output.logits.shape == video.shape
-    assert output.posterior_mean.shape == (2, 4, 3, 1, 1)
-    assert output.posterior_logvar.shape == (2, 4, 3, 1, 1)
-    assert output.latents.shape == (2, 4, 3, 1, 1)
+    assert output.posterior_mean.shape == (1, 4, 3, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 3, 7, 7)
+    assert output.latents.shape == (1, 4, 3, 7, 7)
+
+
+def test_video_vae_asserts_224_input_size() -> None:
+    model = VideoVAE(num_colors=8, base_channels=8, latent_channels=4)
+
+    with pytest.raises(AssertionError, match="Expected video frames"):
+        model.encode(torch.randn(1, 8, 4, 64, 64))
 
 
 @pytest.mark.parametrize(
@@ -96,7 +103,7 @@ def test_video_vae_encode_stream_matches_full_encode(
         dropout=0.0,
     )
     model.eval()
-    video = torch.randn(2, 8, frames, 32, 32)
+    video = torch.randn(1, 8, frames, 224, 224)
 
     full_mean, full_logvar = model.encode(video)
     stream_mean, stream_logvar = _encode_stream_in_chunks(model, video, chunk_sizes)
@@ -114,7 +121,7 @@ def test_video_vae_encode_stream_final_flush_emits_trailing_paired_latent() -> N
         dropout=0.0,
     )
     model.eval()
-    video = torch.randn(2, 8, 5, 32, 32)
+    video = torch.randn(1, 8, 5, 224, 224)
 
     state = model.init_encode_stream_state()
     mean_a, logvar_a, state = model.encode_stream(video[:, :, :4], state, final=False)

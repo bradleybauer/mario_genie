@@ -48,9 +48,9 @@ if project_root_str not in sys.path:
 from src.data.npy_db import load_recordings
 
 MESEN_BIN = PROJECT_ROOT / "mesen" / "bin" / "linux-x64" / "Release" / "Mesen"
-ROM_PATH = PROJECT_ROOT / "nes" / "Super Mario Bros. (Japan, USA).nes"
+ROM_PATH = PROJECT_ROOT / "roms" / "Super Mario Bros. (Japan, USA).nes"
 RAW_DATA_DIR = PROJECT_ROOT / "data" / "raw"
-LUA_SCRIPT = PROJECT_ROOT / "scripts" / "collector_autostart.lua"
+LUA_SCRIPT = PROJECT_ROOT / "scripts" / "collect" / "collector_autostart.lua"
 
 # ---------------------------------------------------------------------------
 # RAM byte indices (into the 2048-byte NES internal RAM snapshot)
