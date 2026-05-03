@@ -86,21 +86,6 @@ def apply_palette_index_augmentation(
     augmented[replace_mask] = sampled.to(device=frames.device, dtype=frames.dtype)
     return augmented
 
-
-def split_context_targets(
-    logits: torch.Tensor,
-    frames: torch.Tensor,
-    context_frames: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if context_frames <= 0:
-        return logits, frames
-    if context_frames >= frames.shape[1]:
-        raise ValueError(
-            f"context_frames ({context_frames}) must be smaller than total clip length ({frames.shape[1]})"
-        )
-    return logits[:, :, context_frames:], frames[:, context_frames:]
-
-
 def save_video_preview(
     path: Path,
     frames: torch.Tensor,
@@ -126,7 +111,6 @@ def evaluate_video_vae(
     device: torch.device,
     num_colors: int,
     kl_weight: float,
-    context_frames: int = 0,
     onehot_dtype: torch.dtype = torch.float32,
     focal_gamma: float = 0.0,
     class_weight: torch.Tensor | None = None,
@@ -172,7 +156,8 @@ def evaluate_video_vae(
             onehot_buffer = model_input
             with autocast_context():
                 outputs = model(model_input, sample_posterior=False)
-            recon_logits, recon_targets = split_context_targets(outputs.logits, frames, context_frames)
+            recon_logits = outputs.logits
+            recon_targets = frames
 
             pixel_weight = None
             if class_weight is not None or temporal_change_boost > 0:
@@ -184,30 +169,18 @@ def evaluate_video_vae(
 
                 # Add temporal change boost independently of class weight.
                 if temporal_change_boost > 0:
-                    tc = temporal_change_weight(
-                        frames, boost=temporal_change_boost,
-                        context_frames=context_frames,
-                    )
-                    if context_frames > 0:
-                        raw_cw = raw_cw[:, context_frames:]
+                    tc = temporal_change_weight(frames, boost=temporal_change_boost)
                     raw_cw = raw_cw + temporal_change_boost * (tc - 1.0)
 
                 # Spatially smooth the combined map.
                 if class_weight is not None and class_weight_radius >= 0.5:
-                    if context_frames > 0 and temporal_change_boost > 0:
-                        ctx_cw = class_weight.to(frames.device)[frames[:, :context_frames]]
-                        combined = torch.cat([ctx_cw, raw_cw], dim=1)
-                    else:
-                        combined = raw_cw
                     pixel_weight = spatial_weight_map(
                         frames, class_weight,
                         radius=class_weight_radius,
                         hardness=class_weight_hardness,
                         temporal_ema=class_weight_temporal_ema,
-                        per_pixel_weight=combined,
+                        per_pixel_weight=raw_cw,
                     )
-                    if context_frames > 0:
-                        pixel_weight = pixel_weight[:, context_frames:]
                 else:
                     pixel_weight = raw_cw
 
