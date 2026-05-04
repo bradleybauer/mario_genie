@@ -128,6 +128,7 @@ def _build_compare_color_map(runs: list[tuple[str, list[dict], dict]]) -> dict[s
 def _discover_metrics(
     all_entries: list[list[dict]],
     metric_names: list[str] | None,
+    metric_filters: list[str] | None,
     show_hw: bool,
     show_lr: bool,
 ) -> list[str]:
@@ -135,25 +136,31 @@ def _discover_metrics(
     if not show_hw:
         skip_keys |= HW_METRICS
     if metric_names is not None:
-        return metric_names
-    all_keys: set[str] = set()
-    for entries in all_entries:
-        for m in entries:
-            all_keys.update(m.keys())
-    candidates = sorted(all_keys - skip_keys)
-    # Keep only numeric
-    numeric = []
-    for name in candidates:
-        if not show_lr and _is_lr_metric(name):
-            continue
-        if _is_effective_weight_metric(name):
-            continue
+        numeric = metric_names
+    else:
+        all_keys: set[str] = set()
         for entries in all_entries:
-            sample = next((m[name] for m in entries if name in m and _is_numeric_metric_value(m[name])), None)
-            if _is_numeric_metric_value(sample):
-                numeric.append(name)
-                break
-    return numeric
+            for m in entries:
+                all_keys.update(m.keys())
+        candidates = sorted(all_keys - skip_keys)
+        # Keep only numeric
+        numeric = []
+        for name in candidates:
+            if not show_lr and _is_lr_metric(name):
+                continue
+            if _is_effective_weight_metric(name):
+                continue
+            for entries in all_entries:
+                sample = next((m[name] for m in entries if name in m and _is_numeric_metric_value(m[name])), None)
+                if _is_numeric_metric_value(sample):
+                    numeric.append(name)
+                    break
+
+    if not metric_filters:
+        return numeric
+
+    allowed_names = set(metric_filters)
+    return [name for name in numeric if name in allowed_names]
 
 
 def _numeric_series(entries: list[dict], name: str) -> tuple[list[int], list[float]]:
@@ -176,6 +183,7 @@ def plot_metrics(
     metrics: list[dict],
     config: dict,
     metric_names: list[str] | None = None,
+    metric_filters: list[str] | None = None,
     smooth: int = 10,
     smooth_passes: int = 1,
     show_hw: bool = False,
@@ -189,7 +197,7 @@ def plot_metrics(
         print("No metrics found in checkpoint.")
         sys.exit(1)
 
-    numeric_metrics = _discover_metrics([train, evals], metric_names, show_hw, show_lr)
+    numeric_metrics = _discover_metrics([train, evals], metric_names, metric_filters, show_hw, show_lr)
     if not numeric_metrics:
         print("No numeric metrics to plot.")
         sys.exit(1)
@@ -244,6 +252,7 @@ def plot_metrics(
 def plot_compare(
     runs: list[tuple[str, list[dict], dict]],
     metric_names: list[str] | None = None,
+    metric_filters: list[str] | None = None,
     smooth: int = 10,
     smooth_passes: int = 1,
     show_hw: bool = False,
@@ -256,7 +265,7 @@ def plot_compare(
         all_train.append([m for m in metrics if m.get("type") == "train"])
         all_evals.append([m for m in metrics if m.get("type") == "eval"] if show_eval else [])
 
-    numeric_metrics = _discover_metrics(all_train + all_evals, metric_names, show_hw, show_lr)
+    numeric_metrics = _discover_metrics(all_train + all_evals, metric_names, metric_filters, show_hw, show_lr)
     if not numeric_metrics:
         print("No numeric metrics to plot.")
         sys.exit(1)
@@ -316,6 +325,7 @@ def main():
     parser = argparse.ArgumentParser(description="Visualize training metrics from one or more checkpoints")
     parser.add_argument("checkpoints", nargs="+", help="Checkpoint directories or run names (pass multiple to compare)")
     parser.add_argument("--metrics", nargs="+", help="Specific metrics to plot (default: all numeric metrics)")
+    parser.add_argument("--only", nargs="+", metavar="METRIC", help="Only show metrics with these exact names, e.g. --only loss recon")
     parser.add_argument("--smooth", type=int, default=10, help="Smoothing window size (default: 10)")
     parser.add_argument("--smooth-passes", type=int, default=2, help="How many times to apply smoothing (default: 2)")
     parser.add_argument("--hw", action="store_true", help="Include hardware perf metrics (gpu_mem_pct, samples/steps per sec)")
@@ -336,6 +346,7 @@ def main():
             metrics,
             config,
             metric_names=args.metrics,
+            metric_filters=args.only,
             smooth=args.smooth,
             smooth_passes=args.smooth_passes,
             show_hw=args.hw,
@@ -359,6 +370,7 @@ def main():
         plot_compare(
             runs,
             metric_names=args.metrics,
+            metric_filters=args.only,
             smooth=args.smooth,
             smooth_passes=args.smooth_passes,
             show_hw=args.hw,
