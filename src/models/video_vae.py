@@ -12,6 +12,7 @@ upsamples time back to the original length during ``forward``.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -27,12 +28,58 @@ def _num_groups(channels: int, preferred: int = 8) -> int:
     return groups
 
 
-def _num_spatial_downsamples(*, remove_down5_block6: bool = False) -> int:
-    return 4 if remove_down5_block6 else 5
+def _spatial_replicate_pad3d(x: Tensor, pad_h: int, pad_w: int) -> Tensor:
+    """Spatial-only replicate pad on a 5D (B, C, T, H, W) tensor.
+
+    Implemented via a 2D reshape because ``replication_pad3d_backward`` uses
+    32-bit indexing internally and overflows for large video tensors (PyTorch
+    issue with large B*C*T*H*W). ``replication_pad2d`` uses 64-bit indexing.
+    """
+    if pad_h <= 0 and pad_w <= 0:
+        return x
+    batch_size, channels, frames, height, width = x.shape
+    # Move T next to B so we can collapse them into the batch dim of a 2D pad.
+    x2d = x.permute(0, 2, 1, 3, 4).reshape(batch_size * frames, channels, height, width)
+    x2d = F.pad(x2d, (pad_w, pad_w, pad_h, pad_h), mode="replicate")
+    new_h = height + 2 * pad_h
+    new_w = width + 2 * pad_w
+    return x2d.reshape(batch_size, frames, channels, new_h, new_w).permute(0, 2, 1, 3, 4)
 
 
-def _downsampled_spatial_size(size: int, *, remove_down5_block6: bool = False) -> int:
-    for _ in range(_num_spatial_downsamples(remove_down5_block6=remove_down5_block6)):
+LATENT_GRID_SIZE_CHOICES = (7, 14)
+
+
+def normalize_latent_grid_size(latent_grid_size: int = 7) -> int:
+    latent_grid_size = int(latent_grid_size)
+    if latent_grid_size not in LATENT_GRID_SIZE_CHOICES:
+        raise ValueError(f"latent_grid_size must be one of {LATENT_GRID_SIZE_CHOICES}")
+    return latent_grid_size
+
+
+def resolve_latent_grid_size(
+    model_cfg: Mapping[str, object] | None = None,
+    legacy_cfg: Mapping[str, object] | None = None,
+    *,
+    default: int = 7,
+) -> int:
+    for cfg in (model_cfg, legacy_cfg):
+        if cfg is None:
+            continue
+        latent_grid_size = cfg.get("latent_grid_size")
+        if latent_grid_size is not None:
+            return normalize_latent_grid_size(int(latent_grid_size))
+        if "remove_down5_block6" in cfg:
+            return 14 if bool(cfg.get("remove_down5_block6")) else 7
+    return normalize_latent_grid_size(default)
+
+
+def _num_spatial_downsamples(*, latent_grid_size: int = 7) -> int:
+    return 4 if normalize_latent_grid_size(latent_grid_size) == 14 else 5
+
+
+def _downsampled_spatial_size(size: int, *, latent_grid_size: int = 7) -> int:
+    latent_grid_size = normalize_latent_grid_size(latent_grid_size)
+    for _ in range(_num_spatial_downsamples(latent_grid_size=latent_grid_size)):
         size = (size + 1) // 2
     return size
 
@@ -61,6 +108,13 @@ class VideoVAEOutput:
     posterior_mean: Tensor
     posterior_logvar: Tensor
     latents: Tensor
+
+
+@dataclass
+class VideoVAEPredictiveOutput(VideoVAEOutput):
+    observed_frames: int
+    observed_latents: int
+    dropped_latents: int
 
 
 class CausalConv3d(nn.Module):
@@ -102,7 +156,7 @@ class CausalConv3d(nn.Module):
             first_frame = x[:, :, :1].expand(-1, -1, pad_t, -1, -1)
             x = torch.cat((first_frame, x), dim=2)
         if pad_h > 0 or pad_w > 0:
-            x = F.pad(x, (pad_w, pad_w, pad_h, pad_h, 0, 0), mode="replicate")
+            x = _spatial_replicate_pad3d(x, pad_h, pad_w)
         return self.conv(x)
 
     def forward_stream(self, x: Tensor, state: Tensor | None = None) -> tuple[Tensor, Tensor | None]:
@@ -123,7 +177,7 @@ class CausalConv3d(nn.Module):
             next_state = None
 
         if pad_h > 0 or pad_w > 0:
-            x = F.pad(x, (pad_w, pad_w, pad_h, pad_h, 0, 0), mode="replicate")
+            x = _spatial_replicate_pad3d(x, pad_h, pad_w)
         return self.conv(x), next_state
 
 
@@ -255,9 +309,9 @@ class VideoVAE(nn.Module):
     Encoder: learned stem -> 5 learned spatial downsamples -> latent
     Decoder: latent -> 5 learned upsamples -> full resolution logits
 
-    Spatial compression: 32x by default, or 16x with ``remove_down5_block6``.
+    Spatial compression: 32x by default, or 16x with ``latent_grid_size=14``.
     Temporal compression: 1x or 2x depending on ``temporal_downsample``.
-    Decoder width: 2x the encoder width at each mirrored stage.
+    Decoder width mirrors the encoder width at each stage.
     """
 
     def __init__(
@@ -267,7 +321,7 @@ class VideoVAE(nn.Module):
         base_channels: int = 24,
         latent_channels: int = 16,
         temporal_downsample: int = 0,
-        remove_down5_block6: bool = False,
+        latent_grid_size: int = 7,
         dropout: float = 0.01,
     ) -> None:
         super().__init__()
@@ -278,13 +332,14 @@ class VideoVAE(nn.Module):
         self.num_colors = num_colors
         self.latent_channels = latent_channels
         self.temporal_downsample = temporal_downsample
-        self.remove_down5_block6 = remove_down5_block6
+        self.latent_grid_size = normalize_latent_grid_size(latent_grid_size)
+        wide_latent_grid = self.latent_grid_size == 14
 
         hidden_2 = base_channels * 2
         hidden_4 = base_channels * 4
         hidden_8 = base_channels * 8
         encoder_projection_channels = latent_channels * 2
-        decoder_base_channels = base_channels * 2
+        decoder_base_channels = base_channels
         decoder_hidden_4 = decoder_base_channels * 2
         decoder_hidden_8 = decoder_base_channels * 4
         decoder_hidden_16 = decoder_base_channels * 8
@@ -300,7 +355,7 @@ class VideoVAE(nn.Module):
         self.encoder_block4 = ResidualBlock3D(hidden_4, dropout=dropout)
         self.encoder_down4 = Downsample3D(hidden_4, hidden_8, downsample_time=temporal_downsample == 1)
         self.encoder_block5 = ResidualBlock3D(hidden_8, dropout=dropout)
-        if remove_down5_block6:
+        if wide_latent_grid:
             self.encoder_down5 = nn.Identity()
             self.encoder_block6 = nn.Identity()
         else:
@@ -308,9 +363,10 @@ class VideoVAE(nn.Module):
             self.encoder_block6 = ResidualBlock3D(hidden_8, dropout=dropout)
         self.encoder_mid = ResidualBlock3D(hidden_8, dropout=dropout)
         self.encoder_out = nn.Conv3d(hidden_8, encoder_projection_channels, kernel_size=1)
+        self.predictive_latent_pad = nn.Parameter(torch.zeros(1, latent_channels, 1, 1, 1))
         self.decoder_in = nn.Conv3d(decoder_input_channels, decoder_hidden_16, kernel_size=1)
         self.decoder_mid = ResidualBlock3D(decoder_hidden_16, dropout=dropout)
-        if remove_down5_block6:
+        if wide_latent_grid:
             self.decoder_block6 = nn.Identity()
             self.decoder_up1 = nn.Identity()
         else:
@@ -349,6 +405,9 @@ class VideoVAE(nn.Module):
         unexpected_keys: list[str],
         error_msgs: list[str],
     ) -> None:
+        predictive_pad_key = f"{prefix}predictive_latent_pad"
+        if predictive_pad_key not in state_dict:
+            state_dict[predictive_pad_key] = self.predictive_latent_pad.detach().clone()
         for legacy_prefix in (f"{prefix}encoder_global_attn.", f"{prefix}decoder_global_attn."):
             legacy_keys = [key for key in state_dict if key.startswith(legacy_prefix)]
             for key in legacy_keys:
@@ -372,7 +431,7 @@ class VideoVAE(nn.Module):
         x = self.encoder_block4(x)
         x = self.encoder_down4(x)
         x = self.encoder_block5(x)
-        if not self.remove_down5_block6:
+        if self.latent_grid_size != 14:
             x = self.encoder_down5(x)
             x = self.encoder_block6(x)
         x = self.encoder_mid(x)
@@ -410,7 +469,7 @@ class VideoVAE(nn.Module):
         x, encoder_block4_state = self.encoder_block4.forward_stream(x, state.get("encoder_block4"))
         x, encoder_down4_state = self.encoder_down4.forward_stream(x, state.get("encoder_down4"), final=final)
         x, encoder_block5_state = self.encoder_block5.forward_stream(x, state.get("encoder_block5"))
-        if not self.remove_down5_block6:
+        if self.latent_grid_size != 14:
             x, encoder_down5_state = self.encoder_down5.forward_stream(x, state.get("encoder_down5"), final=final)
         else:
             encoder_down5_state = state.get("encoder_down5")
@@ -434,7 +493,7 @@ class VideoVAE(nn.Module):
             empty = x.new_empty((x.shape[0], self.latent_channels, 0, x.shape[3], x.shape[4]))
             return empty, empty, next_state
 
-        if not self.remove_down5_block6:
+        if self.latent_grid_size != 14:
             x, encoder_block6_state = self.encoder_block6.forward_stream(x, state.get("encoder_block6"))
         else:
             encoder_block6_state = state.get("encoder_block6")
@@ -450,10 +509,24 @@ class VideoVAE(nn.Module):
         std = torch.exp(0.5 * logvar)
         return mean + std * torch.randn_like(std)
 
+    def _latent_time_length(self, frames: int) -> int:
+        if frames <= 0:
+            raise ValueError("frames must be > 0")
+        if self.temporal_downsample == 1:
+            return (frames + 1) // 2
+        return frames
+
+    def _frames_for_latent_time(self, latent_frames: int, *, max_frames: int) -> int:
+        if latent_frames <= 0:
+            raise ValueError("latent_frames must be > 0")
+        if self.temporal_downsample == 1:
+            return min(max_frames, latent_frames * 2)
+        return min(max_frames, latent_frames)
+
     def decode(self, latents: Tensor, *, output_shape: tuple[int, int, int] | None = None) -> Tensor:
         x = self.decoder_in(latents)
         x = self.decoder_mid(x)
-        if not self.remove_down5_block6:
+        if self.latent_grid_size != 14:
             x = self.decoder_block6(x)
             x = self.decoder_up1(x)
         x = self.decoder_block5(x)
@@ -479,8 +552,68 @@ class VideoVAE(nn.Module):
             x = x[:, :, :output_frames, :output_height, :output_width]
         return x
 
-    def forward(self, video: Tensor, *, sample_posterior: bool = True) -> VideoVAEOutput:
+    def forward_predictive(
+        self,
+        video: Tensor,
+        *,
+        max_drop_ratio: float = 0.3,
+        sample_posterior: bool = True,
+    ) -> VideoVAEPredictiveOutput:
+        """Encode a prefix and decode a full sequence with learned future padding."""
+        if video.ndim != 5:
+            raise ValueError(f"Expected (B, C, T, H, W), got {tuple(video.shape)}")
+        if video.shape[1] != self.num_colors:
+            raise ValueError(
+                f"Expected {self.num_colors} channels, got {video.shape[1]}."
+            )
+        if not (0.0 <= max_drop_ratio <= 1.0):
+            raise ValueError("max_drop_ratio must be in [0, 1]")
+
+        output_shape = (video.shape[2], video.shape[3], video.shape[4])
+        full_latent_frames = self._latent_time_length(video.shape[2])
+        max_dropped_latents = int((full_latent_frames - 1) * max_drop_ratio)
+        if max_dropped_latents > 0:
+            dropped_latents = int(torch.randint(max_dropped_latents + 1, (), device=video.device).item())
+        else:
+            dropped_latents = 0
+        observed_latents = full_latent_frames - dropped_latents
+        observed_frames = self._frames_for_latent_time(observed_latents, max_frames=video.shape[2])
+
+        mean, logvar = self.encode(video[:, :, :observed_frames])
+        latents = self.reparameterize(mean, logvar, sample_posterior=sample_posterior)
+        pad_latents = full_latent_frames - latents.shape[2]
+        if pad_latents > 0:
+            pad = self.predictive_latent_pad.to(dtype=latents.dtype)
+            pad = pad.expand(latents.shape[0], -1, pad_latents, latents.shape[3], latents.shape[4])
+            decoder_latents = torch.cat((latents, pad), dim=2)
+        else:
+            decoder_latents = latents
+        logits = self.decode(decoder_latents, output_shape=output_shape)
+        return VideoVAEPredictiveOutput(
+            logits=logits,
+            posterior_mean=mean,
+            posterior_logvar=logvar,
+            latents=decoder_latents,
+            observed_frames=observed_frames,
+            observed_latents=observed_latents,
+            dropped_latents=dropped_latents,
+        )
+
+    def forward(
+        self,
+        video: Tensor,
+        *,
+        sample_posterior: bool = True,
+        predictive_reconstruction: bool = False,
+        predictive_max_drop_ratio: float = 0.3,
+    ) -> VideoVAEOutput:
         """Accept one-hot palette frames ``(B, C, T, H, W)``."""
+        if predictive_reconstruction:
+            return self.forward_predictive(
+                video,
+                max_drop_ratio=predictive_max_drop_ratio,
+                sample_posterior=sample_posterior,
+            )
         if video.ndim != 5:
             raise ValueError(f"Expected (B, C, T, H, W), got {tuple(video.shape)}")
         if video.shape[1] != self.num_colors:

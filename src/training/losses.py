@@ -35,6 +35,42 @@ def softened_inverse_frequency_weights(
     return weights / weights.mean().clamp_min(eps)
 
 
+def vae_kl_loss(
+    mean: Tensor,
+    logvar: Tensor,
+    *,
+    free_bits: float = 0.0,
+    channel_dim: int = 1,
+) -> Tensor:
+    """Gaussian VAE KL loss with optional channel-wise free bits.
+
+    ``free_bits`` is measured in nats per latent channel after averaging each
+    channel over all other dimensions. A value of ``0`` preserves the standard
+    global mean KL used by the existing VAE trainers.
+    """
+    if mean.shape != logvar.shape:
+        raise ValueError(
+            f"mean and logvar must have the same shape, got {tuple(mean.shape)} and {tuple(logvar.shape)}"
+        )
+    if free_bits < 0.0:
+        raise ValueError("free_bits must be >= 0")
+
+    element_kl = -0.5 * (1.0 + logvar - mean.square() - logvar.exp())
+    if free_bits == 0.0:
+        return element_kl.mean()
+
+    if element_kl.ndim == 0:
+        raise ValueError("channel-wise free bits require at least one latent channel dimension")
+    if channel_dim < 0:
+        channel_dim += element_kl.ndim
+    if not 0 <= channel_dim < element_kl.ndim:
+        raise ValueError(f"channel_dim must be in [0, {element_kl.ndim - 1}], got {channel_dim}")
+
+    reduce_dims = tuple(dim for dim in range(element_kl.ndim) if dim != channel_dim)
+    channel_kl = element_kl.mean(dim=reduce_dims) if reduce_dims else element_kl
+    return channel_kl.clamp_min(float(free_bits)).mean()
+
+
 def focal_cross_entropy(
     logits: Tensor,
     targets: Tensor,

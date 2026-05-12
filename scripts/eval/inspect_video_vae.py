@@ -47,7 +47,7 @@ from src.data.dataset_index import load_index
 from src.data.normalized_dataset import load_palette_tensor
 from src.data.video_frames import resize_palette_frames
 from src.models.latent_utils import LatentNormalization, load_json, load_latent_normalization
-from src.models.video_vae import VideoVAE
+from src.models.video_vae import VideoVAE, resolve_latent_grid_size
 from src.training.losses import (
     focal_cross_entropy,
     softened_inverse_frequency_weights,
@@ -132,7 +132,7 @@ def _build_model(config: dict, device: torch.device) -> VideoVAE:
         base_channels=tcfg["base_channels"],
         latent_channels=tcfg["latent_channels"],
         temporal_downsample=tcfg.get("temporal_downsample", 0),
-        remove_down5_block6=bool(tcfg.get("remove_down5_block6", False)),
+        latent_grid_size=resolve_latent_grid_size(tcfg),
         dropout=0.0,
     )
     return model.to(device)

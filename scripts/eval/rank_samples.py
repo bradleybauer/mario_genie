@@ -33,7 +33,7 @@ project_root_str = str(PROJECT_ROOT)
 if project_root_str not in sys.path:
     sys.path.insert(0, project_root_str)
 
-from src.models.video_vae import VideoVAE
+from src.models.video_vae import VideoVAE, resolve_latent_grid_size
 from src.data.normalized_dataset import NormalizedSequenceDataset, load_palette_tensor
 from src.training.palette_video_vae_training import (
     frames_to_one_hot,
@@ -151,7 +151,7 @@ def _build_model_from_config(config: dict, num_colors: int, device: torch.device
         base_channels=int(model_cfg.get("base_channels", config.get("base_channels", 64))),
         latent_channels=int(model_cfg.get("latent_channels", config.get("latent_channels", 64))),
         temporal_downsample=int(model_cfg.get("temporal_downsample", config.get("temporal_downsample", 0))),
-        remove_down5_block6=bool(model_cfg.get("remove_down5_block6", config.get("remove_down5_block6", False))),
+        latent_grid_size=resolve_latent_grid_size(model_cfg, config),
         dropout=float(model_cfg.get("dropout", config.get("dropout", 0.0))),
     ).to(device)
     model.eval()

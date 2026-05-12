@@ -55,7 +55,7 @@ apply_plot_style()
 
 from src.data.latent_dataset import LatentSequenceDataset
 from src.data.normalized_dataset import NormalizedSequenceDataset, load_palette_tensor
-from src.models.video_vae import VideoVAE
+from src.models.video_vae import VideoVAE, resolve_latent_grid_size
 from src.path_utils import resolve_workspace_path
 from src.training.palette_video_vae_training import frames_to_one_hot
 from src.training.training_utils import load_model_state_dict
@@ -91,7 +91,7 @@ def _build_model(config: dict, device: torch.device) -> VideoVAE:
         base_channels=tcfg["base_channels"],
         latent_channels=tcfg["latent_channels"],
         temporal_downsample=tcfg.get("temporal_downsample", 0),
-        remove_down5_block6=bool(tcfg.get("remove_down5_block6", False)),
+        latent_grid_size=resolve_latent_grid_size(tcfg),
         dropout=0.0,
     )
     return model.to(device)

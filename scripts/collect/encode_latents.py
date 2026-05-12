@@ -38,7 +38,7 @@ project_root_str = str(PROJECT_ROOT)
 if project_root_str not in sys.path:
     sys.path.insert(0, project_root_str)
 
-from src.models.video_vae import VideoVAE
+from src.models.video_vae import VideoVAE, resolve_latent_grid_size
 from src.models.latent_utils import load_json
 from src.data.video_frames import SUPPORTED_FRAME_SIZES, resize_palette_frames
 from src.path_utils import serialize_project_path
@@ -51,25 +51,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-dir", type=str, default="data/normalized",
                         help="Directory containing normalized .npz files.")
     parser.add_argument("--output-dir", type=str, default=None,
-                        help="Directory to write latent .npz files (defaults to data/latents or data/latents_<frame-size>).")
+                        help="Directory to write latent .npz files (defaults to data/latents.")
     parser.add_argument("--video-vae-checkpoint", type=str, default=None,
                         help="Path to the video VAE checkpoint (.pt).")
     parser.add_argument("--video-vae-config", type=str, default=None,
                         help="Path to the video VAE config.json (inferred from checkpoint dir if omitted).")
-    parser.add_argument(
-        "--frame-size",
-        type=int,
-        default=224,
-        choices=SUPPORTED_FRAME_SIZES,
-        help="Frame size to encode after runtime resizing.",
-    )
     parser.add_argument("--batch-frames", type=int, default=64,
                         help="Number of frames to encode at once (temporal batch size).")
     parser.add_argument("--min-batch-frames", type=int, default=2,
                         help="Minimum frames per chunk when auto-shrinking after CUDA OOM.")
     parser.add_argument("--onehot-dtype", type=str, default="bfloat16",
                         choices=["float32", "float16", "bfloat16"])
-    parser.add_argument("--autocast", action="store_true",
+    parser.add_argument("--autocast", action="store_true", default=True,
                         help="Use torch.autocast for encoding.")
     parser.add_argument("--autocast-dtype", type=str, default="bfloat16",
                         choices=["float16", "bfloat16"])
@@ -127,7 +120,7 @@ def load_video_vae(
         base_channels=base_channels,
         latent_channels=latent_channels,
         temporal_downsample=temporal_downsample,
-        remove_down5_block6=bool(model_cfg.get("remove_down5_block6", cfg.get("remove_down5_block6", False))),
+        latent_grid_size=resolve_latent_grid_size(model_cfg, cfg),
     )
     state = torch.load(checkpoint_path, map_location=device, weights_only=False)
     state_dict = state["model"] if isinstance(state, dict) and "model" in state else state
@@ -238,8 +231,7 @@ def encode_file(
 
             if current_batch_frames <= min_batch_frames:
                 raise RuntimeError(
-                    f"CUDA OOM even at minimum batch-frames ({min_batch_frames}). "
-                    "Try lowering --frame-size, enabling --autocast, or using CPU."
+                    f"CUDA OOM even at minimum batch-frames ({min_batch_frames})."
                 ) from exc
 
             next_batch_frames = max(min_batch_frames, current_batch_frames // 2)

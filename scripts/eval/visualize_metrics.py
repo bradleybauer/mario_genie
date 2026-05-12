@@ -219,7 +219,6 @@ def plot_metrics(
 
         if train_steps:
             if smooth > 1 and len(train_vals) >= smooth:
-                ax.plot(train_steps, train_vals, alpha=0.3, color=run_color, linewidth=0.8)
                 ax.plot(
                     train_steps,
                     _smooth(train_vals, smooth, smooth_passes),
@@ -290,7 +289,6 @@ def plot_compare(
             train_steps, train_vals = _numeric_series(train, name)
 
             if train_steps:
-                ax.plot(train_steps, train_vals, alpha=0.15, color=color, linewidth=0.6)
                 if smooth > 1 and len(train_vals) >= smooth:
                     ax.plot(
                         train_steps,

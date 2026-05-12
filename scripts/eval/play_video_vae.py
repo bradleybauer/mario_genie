@@ -32,7 +32,7 @@ project_root_str = str(PROJECT_ROOT)
 if project_root_str not in sys.path:
     sys.path.insert(0, project_root_str)
 
-from src.models.video_vae import VideoVAE
+from src.models.video_vae import VideoVAE, resolve_latent_grid_size
 from src.data.normalized_dataset import load_palette_info
 from src.data.video_frames import (
     CANONICAL_FRAME_HEIGHT,
@@ -472,7 +472,7 @@ def main() -> None:
     base_channels = args.base_channels or int(config_model.get("base_channels", config.get("base_channels", 64)))
     latent_channels = args.latent_channels or int(config_model.get("latent_channels", config.get("latent_channels", 64)))
     temporal_downsample = int(config_model.get("temporal_downsample", config.get("temporal_downsample", 0)))
-    remove_down5_block6 = bool(config_model.get("remove_down5_block6", config.get("remove_down5_block6", False)))
+    latent_grid_size = resolve_latent_grid_size(config_model, config)
     frame_height = int(args.frame_size or config_data.get("frame_height", CANONICAL_FRAME_HEIGHT))
     frame_width = int(args.frame_size or config_data.get("frame_width", CANONICAL_FRAME_WIDTH))
 
@@ -498,7 +498,7 @@ def main() -> None:
         base_channels=base_channels,
         latent_channels=latent_channels,
         temporal_downsample=temporal_downsample,
-        remove_down5_block6=remove_down5_block6,
+        latent_grid_size=latent_grid_size,
     ).to(device)
 
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)

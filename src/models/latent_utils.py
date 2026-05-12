@@ -14,7 +14,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
-from src.models.video_vae import VideoVAE
+from src.models.video_vae import VideoVAE, resolve_latent_grid_size
 from src.path_utils import resolve_workspace_path
 
 
@@ -165,7 +165,7 @@ def load_video_vae(
         latent_channels=latent_channels,
         temporal_downsample=temporal_downsample,
         dropout=dropout,
-        remove_down5_block6=bool(model_cfg.get("remove_down5_block6", cfg.get("remove_down5_block6", False))),
+        latent_grid_size=resolve_latent_grid_size(model_cfg, cfg),
     )
     state = torch.load(checkpoint_path, map_location=device, weights_only=False)
     vae.load_state_dict(state["model"] if isinstance(state, dict) and "model" in state else state)

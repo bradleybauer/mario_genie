@@ -8,7 +8,7 @@ from typing import Any, Iterator
 
 import torch
 from accelerate import Accelerator
-from accelerate.utils import ProjectConfiguration
+from accelerate.utils import DistributedDataParallelKwargs, ProjectConfiguration
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -34,11 +34,16 @@ def create_accelerator_runtime(
     output_dir: Path,
     mixed_precision: str,
     gradient_accumulation_steps: int = 1,
+    find_unused_parameters: bool = False,
 ) -> AcceleratorRuntime:
+    kwargs_handlers = []
+    if find_unused_parameters:
+        kwargs_handlers.append(DistributedDataParallelKwargs(find_unused_parameters=True))
     accelerator = Accelerator(
         mixed_precision=mixed_precision,
         gradient_accumulation_steps=gradient_accumulation_steps,
         project_config=ProjectConfiguration(project_dir=str(output_dir)),
+        kwargs_handlers=kwargs_handlers or None,
     )
     return AcceleratorRuntime(
         accelerator=accelerator,

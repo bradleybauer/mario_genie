@@ -312,13 +312,11 @@ The top 2 colors alone cover ~77% of all pixels. The rarest color appears in onl
 
 **Approach:**
 
-Three changes layered on top of each other:
+Two changes layered on top of each other:
 
 1. **Focal loss** (`--focal-gamma`): Down-weights easy (well-classified) pixels so the model spends more capacity on hard ones. Gamma of 1.0 is a mild version; 2.0 is the typical aggressive setting.
 
-2. **Inverse-frequency class weights** (`--use-class-weights`): Weights each palette color by $w_i = p_i^{-\alpha}$ (normalized to mean 1), with default $\alpha = 0.5$. The most frequent color (41.6%) gets weight 0.05, the rarest (0.005%) gets 4.87 — a ~95× ratio. Full inverse-frequency ($\alpha = 1$) would be ~8,600× (probably to large?). Computed offline from `palette_distribution.json`.
-
-3. **GAN with LeCAM regularization** (`--use-gan`, `--use-lecam`): A compact 3D hinge-loss discriminator that pushes reconstructions toward sharper, more realistic output. LeCAM EMA regularization stabilizes discriminator training by penalizing when its real/fake logit gap drifts too far from the running average.
+2. **GAN with LeCAM regularization** (`--use-gan`, `--use-lecam`): A compact 3D hinge-loss discriminator that pushes reconstructions toward sharper, more realistic output. LeCAM EMA regularization stabilizes discriminator training by penalizing when its real/fake logit gap drifts too far from the running average.
 
 **Result:**
 

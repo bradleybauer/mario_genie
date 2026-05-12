@@ -18,6 +18,7 @@ Controls:
 Usage:
     python scripts/play_recording.py path/to/recording.avi
     python scripts/play_recording.py path/to/recording.ram.npy
+    python scripts/play_recording.py path/to/recording.avi --fps 1
 """
 from __future__ import annotations
 
@@ -93,6 +94,8 @@ def load_npy_recording(base: Path):
 _BTN_SIZE = 20
 _BTN_GAP = 2
 _BTN_STEP = _BTN_SIZE + _BTN_GAP
+_CONTROLLER_WIDTH = 190
+_CONTROLLER_GAP = 12
 
 
 def _draw_rect_btn(surface, font, label, x, y, pressed, w=_BTN_SIZE, h=_BTN_SIZE):
@@ -117,41 +120,64 @@ def draw_controller(
     font: pygame.font.Font,
     input_byte: int,
     x: int, y: int,
+    label: str = "P1",
+    enabled_mask: int = 0xFF,
 ) -> int:
     """Draw NES controller state for port 1. Returns y after drawing."""
     bval = input_byte
-    lbl = font.render("P1", True, (200, 200, 200))
+    lbl = font.render(label, True, (200, 200, 200))
     surface.blit(lbl, (x, y))
     cy = y + 16
+    is_enabled = lambda bit: bool(enabled_mask & (1 << bit))
 
     # D-pad  (3x3 grid, centre empty)
     dx = x
     _draw_rect_btn(surface, font, "U", dx + _BTN_STEP, cy,
-                    bool(bval & (1 << 0)))
+                    is_enabled(0) and bool(bval & (1 << 0)))
     _draw_rect_btn(surface, font, "L", dx, cy + _BTN_STEP,
-                    bool(bval & (1 << 2)))
+                    is_enabled(2) and bool(bval & (1 << 2)))
     _draw_rect_btn(surface, font, "R", dx + 2 * _BTN_STEP, cy + _BTN_STEP,
-                    bool(bval & (1 << 3)))
+                    is_enabled(3) and bool(bval & (1 << 3)))
     _draw_rect_btn(surface, font, "D", dx + _BTN_STEP, cy + 2 * _BTN_STEP,
-                    bool(bval & (1 << 1)))
+                    is_enabled(1) and bool(bval & (1 << 1)))
 
     # Select / Start (pill-shaped)
     mx = dx + 3 * _BTN_STEP + 14
     _draw_rect_btn(surface, font, "Sel", mx, cy + _BTN_STEP,
-                    bool(bval & (1 << 5)), w=30, h=_BTN_SIZE - 4)
+                    is_enabled(5) and bool(bval & (1 << 5)), w=30, h=_BTN_SIZE - 4)
     _draw_rect_btn(surface, font, "Str", mx + 34, cy + _BTN_STEP,
-                    bool(bval & (1 << 4)), w=30, h=_BTN_SIZE - 4)
+                    is_enabled(4) and bool(bval & (1 << 4)), w=30, h=_BTN_SIZE - 4)
 
     # B / A (circles)
     bx = mx + 74
     _draw_circle_btn(surface, font, "B", bx, cy + _BTN_STEP + _BTN_SIZE // 2,
-                      bool(bval & (1 << 6)))
+                      is_enabled(6) and bool(bval & (1 << 6)))
     _draw_circle_btn(surface, font, "A", bx + _BTN_SIZE + 6,
                       cy + _BTN_STEP + _BTN_SIZE // 2,
-                      bool(bval & (1 << 7)))
+                      is_enabled(7) and bool(bval & (1 << 7)))
 
     y = cy + 3 * _BTN_STEP + 6
     return y
+
+
+def smb1_ram_input_byte(ram: np.ndarray) -> int:
+    """Approximate controller state from SMB1 RAM mirrors.
+
+    This is not a raw controller byte. For SMB1, $000A behaves like a game-side
+    A/B mirror where 0x40=B and 0x80=A for the dataset checked here. The other
+    controller directions/buttons are not exposed here in a reliable raw form,
+    so they should remain visually disabled.
+    """
+    if len(ram) <= 0x000A:
+        return 0
+
+    btn_ab = int(ram[0x000A])
+    input_byte = 0
+    if btn_ab & 0x40:
+        input_byte |= 1 << 6
+    if btn_ab & 0x80:
+        input_byte |= 1 << 7
+    return input_byte
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +209,9 @@ def extract_audio_to_wav(avi_path: Path) -> Path | None:
 # ---------------------------------------------------------------------------
 
 def run(recording_path: Path, scale: int,
-        ram_scale: int, audio_offset: float = 0.0):
+    ram_scale: int, audio_offset: float = 0.0,
+    fps_override: int | None = None,
+    input_frame_offset: int = 0):
     base, avi_path = _resolve_base(recording_path)
     name = base.name
 
@@ -208,13 +236,18 @@ def run(recording_path: Path, scale: int,
     avi_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = round(cap.get(cv2.CAP_PROP_FPS)) or 60
+    source_fps = round(cap.get(cv2.CAP_PROP_FPS)) or 60
+    fps = fps_override or source_fps
+    audio_enabled = fps_override is None
     n_frames = min(n_data, avi_total)
-    print(f"  AVI: {avi_total} frames, {vid_w}x{vid_h}, {fps} FPS")
+    print(f"  AVI: {avi_total} frames, {vid_w}x{vid_h}, {source_fps} FPS")
+    if fps_override is not None:
+        print(f"  Playback FPS override: {fps}")
+        print("  Audio disabled because playback FPS was overridden")
     print(f"  Synchronized frames: {n_frames}")
 
     # --- Extract audio ---
-    wav_path = extract_audio_to_wav(avi_path)
+    wav_path = extract_audio_to_wav(avi_path) if audio_enabled else None
 
     # --- Layout ---
     game_w = vid_w * scale
@@ -231,19 +264,22 @@ def run(recording_path: Path, scale: int,
     oam_map_w, oam_map_h = 192, 180
     oam_section_h = 18 + oam_map_h + 6
     ctrl_section_h = 16 + (3 * _BTN_STEP + 22)
+    ctrl_block_w = 8 + (_CONTROLLER_WIDTH * 2) + _CONTROLLER_GAP
 
     panel_w = ram_label_margin + ram_grid_w + 16
     panel_h = (top_margin + (ram_grid_h + 16) * 2 + grid_gap
                + 200 + section_gap)
 
     hud_h = 36
+    left_col_w = max(game_w, ctrl_block_w)
     left_col_h = game_h + oam_section_h + ctrl_section_h
-    win_w = game_w + panel_w
+    win_w = left_col_w + panel_w
     win_h = max(left_col_h, panel_h) + hud_h
 
     # --- Pygame init ---
     pygame.init()
-    pygame.mixer.init(frequency=44100, channels=2)
+    if audio_enabled:
+        pygame.mixer.init(frequency=44100, channels=2)
     screen = pygame.display.set_mode((win_w, win_h))
     pygame.display.set_caption(f"Recording — {name}")
     clock = pygame.time.Clock()
@@ -382,7 +418,9 @@ def run(recording_path: Path, scale: int,
             else:
                 full_ram = ram
 
-            inp = input_data[frame_idx]
+            input_idx = max(0, min(frame_idx + input_frame_offset, n_frames - 1))
+            inp = input_data[input_idx]
+            ram_inp = smb1_ram_input_byte(ram)
 
             # --- Draw ---
             screen.fill((10, 10, 15))
@@ -394,23 +432,31 @@ def run(recording_path: Path, scale: int,
                 game_surf = pygame.transform.scale(game_surf, (game_w, game_h))
             screen.blit(game_surf, (0, 0))
 
-            # OAM mini-map (below video)
+            # Controller input (below video)
             oy = game_h
+            screen.blit(
+                font.render("-- INPUT --", True, (200, 200, 100)),
+                (4, oy))
+            oy = draw_controller(screen, font, int(inp), 4, oy + 16, label="RAW")
+            draw_controller(
+                screen,
+                font,
+                ram_inp,
+                4 + _CONTROLLER_WIDTH + _CONTROLLER_GAP,
+                game_h + 16,
+                label="RAM",
+                enabled_mask=(1 << 6) | (1 << 7),
+            )
+
+            # OAM mini-map (below input)
             screen.blit(
                 font.render("-- OAM SPRITES --", True, (200, 200, 100)),
                 (4, oy))
             oy += 18
             screen.blit(render_oam_minimap(ram), (4, oy))
-            oy += oam_map_h + 6
-
-            # Controller input (below OAM)
-            screen.blit(
-                font.render("-- INPUT --", True, (200, 200, 100)),
-                (4, oy))
-            draw_controller(screen, font, int(inp), 4, oy + 16)
 
             # --- Right panel ---
-            gx = game_w + ram_label_margin
+            gx = left_col_w + ram_label_margin
             cy = top_margin
 
             # RAM value grid
@@ -485,14 +531,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--audio-offset", type=float, default=0.0,
                         help="Seconds to skip into audio track to fix A/V sync "
                              "(positive = audio was ahead, default: 0.0)")
-    return parser.parse_args()
+    parser.add_argument("--fps", type=int, default=None,
+                        help="Optional playback FPS override (defaults to AVI FPS)")
+    parser.add_argument(
+        "--input-frame-offset",
+        type=int,
+        default=0,
+        help="Shift the input overlay by this many frames relative to video "
+             "(positive = later recorded input, negative = earlier)",
+    )
+    args = parser.parse_args()
+    if args.fps is not None and args.fps < 1:
+        raise SystemExit("--fps must be at least 1")
+    return args
 
 
 def main():
     args = parse_args()
 
     run(args.path, scale=args.scale,
-        ram_scale=args.ram_scale, audio_offset=args.audio_offset)
+        ram_scale=args.ram_scale, audio_offset=args.audio_offset,
+        fps_override=args.fps,
+        input_frame_offset=args.input_frame_offset)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from src.models.ram_vae import RAMVAE
 from src.models.ram_video_vae import RAMVideoVAE
 from src.models.ram_video_vae_v2 import RAMVideoVAEv2
 from src.models.video_vae import VideoVAE
+from src.models.video_vit_vae import VideoViTVAE
 
 
 def _encode_stream_in_chunks(
@@ -72,6 +73,52 @@ def test_video_vae_temporal_downsample_preserves_output_shape() -> None:
     assert output.posterior_mean.shape == (1, 4, 3, 7, 7)
     assert output.posterior_logvar.shape == (1, 4, 3, 7, 7)
     assert output.latents.shape == (1, 4, 3, 7, 7)
+
+
+def test_video_vae_latent_grid_size_14_preserves_video_shape() -> None:
+    model = VideoVAE(
+        num_colors=8,
+        base_channels=8,
+        latent_channels=4,
+        latent_grid_size=14,
+    )
+    video = torch.randn(1, 8, 4, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 4, 14, 14)
+    assert output.posterior_logvar.shape == (1, 4, 4, 14, 14)
+    assert output.latents.shape == (1, 4, 4, 14, 14)
+
+
+def test_video_vae_predictive_reconstruction_pads_dropped_latents(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_randint(high: int, size: tuple[int, ...], *, device: torch.device | None = None) -> torch.Tensor:
+        return torch.full(size, high - 1, device=device, dtype=torch.long)
+
+    monkeypatch.setattr(torch, "randint", fake_randint)
+    model = VideoVAE(
+        num_colors=8,
+        base_channels=8,
+        latent_channels=4,
+        temporal_downsample=1,
+    )
+    video = torch.randn(1, 8, 5, 224, 224)
+
+    output = model(
+        video,
+        sample_posterior=False,
+        predictive_reconstruction=True,
+        predictive_max_drop_ratio=1.0,
+    )
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 1, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 1, 7, 7)
+    assert output.latents.shape == (1, 4, 3, 7, 7)
+    assert output.observed_frames == 2
+    assert output.observed_latents == 1
+    assert output.dropped_latents == 2
 
 
 def test_video_vae_asserts_224_input_size() -> None:
@@ -134,6 +181,228 @@ def test_video_vae_encode_stream_final_flush_emits_trailing_paired_latent() -> N
     assert logvar_b.shape[2] == 1
     torch.testing.assert_close(torch.cat((mean_a, mean_b), dim=2), full_mean, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(torch.cat((logvar_a, logvar_b), dim=2), full_logvar, rtol=1e-5, atol=1e-6)
+
+
+def test_video_vit_vae_preserves_video_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 4, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 4, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 4, 7, 7)
+    assert output.latents.shape == (1, 4, 4, 7, 7)
+
+
+def test_video_vit_vae_temporal_downsample_preserves_output_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        temporal_downsample=1,
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 5, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 3, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 3, 7, 7)
+    assert output.latents.shape == (1, 4, 3, 7, 7)
+
+
+def test_video_vit_vae_latent_grid_size_14_preserves_video_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        latent_grid_size=14,
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 4, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 4, 14, 14)
+    assert output.posterior_logvar.shape == (1, 4, 4, 14, 14)
+    assert output.latents.shape == (1, 4, 4, 14, 14)
+
+
+def test_video_vit_vae_pure_architecture_preserves_video_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        architecture="pure",
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 4, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 4, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 4, 7, 7)
+    assert output.latents.shape == (1, 4, 4, 7, 7)
+
+
+def test_video_vit_vae_original_architecture_preserves_video_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        architecture="original",
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 4, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 4, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 4, 7, 7)
+    assert output.latents.shape == (1, 4, 4, 7, 7)
+
+
+def test_video_vit_vae_swin_no_conv_architecture_preserves_video_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        architecture="swin-no-conv",
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 2, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 2, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 2, 7, 7)
+    assert output.latents.shape == (1, 4, 2, 7, 7)
+
+
+def test_video_vit_vae_swin_architecture_preserves_video_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        architecture="swin",
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 2, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 2, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 2, 7, 7)
+    assert output.latents.shape == (1, 4, 2, 7, 7)
+
+
+def test_video_vit_vae_swin_no_conv_temporal_downsample_preserves_output_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        temporal_downsample=1,
+        architecture="swin-no-conv",
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 5, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 3, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 3, 7, 7)
+    assert output.latents.shape == (1, 4, 3, 7, 7)
+
+
+def test_video_vit_vae_overlap_architecture_preserves_video_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        architecture="overlap",
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 2, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 2, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 2, 7, 7)
+    assert output.latents.shape == (1, 4, 2, 7, 7)
+
+
+def test_video_vit_vae_overlap_temporal_downsample_preserves_output_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        temporal_downsample=1,
+        architecture="overlap",
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 5, 224, 224)
+
+    output = model(video, sample_posterior=False)
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 3, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 3, 7, 7)
+    assert output.latents.shape == (1, 4, 3, 7, 7)
+
+
+def test_video_vit_vae_predictive_reconstruction_pads_dropped_latents(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_randint(high: int, size: tuple[int, ...], *, device: torch.device | None = None) -> torch.Tensor:
+        return torch.full(size, high - 1, device=device, dtype=torch.long)
+
+    monkeypatch.setattr(torch, "randint", fake_randint)
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        temporal_downsample=1,
+        depth=1,
+        num_heads=4,
+    )
+    video = torch.randn(1, 8, 5, 224, 224)
+
+    output = model(
+        video,
+        sample_posterior=False,
+        predictive_reconstruction=True,
+        predictive_max_drop_ratio=1.0,
+    )
+
+    assert output.logits.shape == video.shape
+    assert output.posterior_mean.shape == (1, 4, 1, 7, 7)
+    assert output.posterior_logvar.shape == (1, 4, 1, 7, 7)
+    assert output.latents.shape == (1, 4, 3, 7, 7)
+    assert output.observed_frames == 2
+    assert output.observed_latents == 1
+    assert output.dropped_latents == 2
 
 
 def test_ram_video_vae_preserves_ram_and_video_shapes() -> None:

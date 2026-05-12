@@ -203,24 +203,54 @@ class CompactSpectrogramDiscriminator2D(nn.Module):
         return logits.squeeze(-1)
 
 
+class CompactPaletteFrameDiscriminator2D(CompactSpectrogramDiscriminator2D):
+    """Compact 2D discriminator for independent palette-video frames."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim != 4:
+            raise ValueError(f"Expected input shape (B, C, H, W), got {tuple(x.shape)}")
+        return super().forward(x)
+
+
 def build_palette_discriminator(
     num_palette_colors: int,
     *,
     target_size: str = "~10m",
-) -> CompactVideoDiscriminator3D:
+    mode: str = "3d",
+) -> nn.Module:
     """Factory for project defaults.
 
     Supported presets:
     - ``target_size='~10m'``: around 9-10M parameters.
     - ``target_size='~5m'``: around 5M parameters.
     """
+    return build_palette_discriminator_for_mode(
+        num_palette_colors,
+        target_size=target_size,
+        mode=mode,
+    )
+
+
+def build_palette_discriminator_for_mode(
+    num_palette_colors: int,
+    *,
+    target_size: str = "~10m",
+    mode: str = "3d",
+) -> nn.Module:
+    """Factory for project-default palette-video discriminators."""
     if target_size == "~10m":
-        return CompactVideoDiscriminator3D(in_channels=num_palette_colors)
+        if mode == "3d":
+            return CompactVideoDiscriminator3D(in_channels=num_palette_colors)
+        if mode == "2d":
+            return CompactPaletteFrameDiscriminator2D(in_channels=num_palette_colors)
 
     if target_size == "~5m":
-        return CompactVideoDiscriminator3D(in_channels=num_palette_colors, base_channels=53)
+        if mode == "3d":
+            return CompactVideoDiscriminator3D(in_channels=num_palette_colors, base_channels=53)
+        if mode == "2d":
+            return CompactPaletteFrameDiscriminator2D(in_channels=num_palette_colors, base_channels=56)
 
-    raise ValueError("target_size must be one of: '~10m', '~5m'")
+    raise ValueError("target_size must be one of: '~10m', '~5m'; mode must be one of: '3d', '2d'")
 
 
 def build_mel_discriminator(

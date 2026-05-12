@@ -11,8 +11,11 @@ from PIL import Image
 from torch.utils.data import DataLoader
 
 from src.models.auxiliary_heads import temporal_smoothness_loss
-from src.models.video_vae import VideoVAE
-from src.training.losses import focal_cross_entropy, spatial_weight_map, temporal_change_weight
+from src.training.losses import (
+    focal_cross_entropy,
+    temporal_change_weight,
+    vae_kl_loss,
+)
 
 
 def frames_to_one_hot(
@@ -111,12 +114,9 @@ def evaluate_video_vae(
     device: torch.device,
     num_colors: int,
     kl_weight: float,
+    kl_free_bits: float = 0.0,
     onehot_dtype: torch.dtype = torch.float32,
     focal_gamma: float = 0.0,
-    class_weight: torch.Tensor | None = None,
-    class_weight_radius: float = 0.0,
-    class_weight_hardness: float = 5.0,
-    class_weight_temporal_ema: float = 0.0,
     temporal_change_boost: float = 0.0,
     next_frame_predictor: torch.nn.Module | None = None,
     next_frame_weight: float = 0.0,
@@ -137,6 +137,7 @@ def evaluate_video_vae(
         module.eval()
     recon_losses: list[float] = []
     kl_losses: list[float] = []
+    raw_kl_losses: list[float] = []
     next_frame_losses: list[float] = []
     temporal_smooth_losses: list[float] = []
     preview: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -160,38 +161,19 @@ def evaluate_video_vae(
             recon_targets = frames
 
             pixel_weight = None
-            if class_weight is not None or temporal_change_boost > 0:
-                # Start with per-pixel class weights (or ones).
-                if class_weight is not None:
-                    raw_cw = class_weight.to(frames.device)[frames]  # (B, T, H, W)
-                else:
-                    raw_cw = torch.ones_like(frames, dtype=torch.float32)
-
-                # Add temporal change boost independently of class weight.
-                if temporal_change_boost > 0:
-                    tc = temporal_change_weight(frames, boost=temporal_change_boost)
-                    raw_cw = raw_cw + temporal_change_boost * (tc - 1.0)
-
-                # Spatially smooth the combined map.
-                if class_weight is not None and class_weight_radius >= 0.5:
-                    pixel_weight = spatial_weight_map(
-                        frames, class_weight,
-                        radius=class_weight_radius,
-                        hardness=class_weight_hardness,
-                        temporal_ema=class_weight_temporal_ema,
-                        per_pixel_weight=raw_cw,
-                    )
-                else:
-                    pixel_weight = raw_cw
+            if temporal_change_boost > 0:
+                pixel_weight = temporal_change_weight(frames, boost=temporal_change_boost)
 
             recon_loss = focal_cross_entropy(
                 recon_logits,
                 recon_targets,
                 gamma=focal_gamma,
-                class_weight=class_weight if class_weight_radius < 0.5 else None,
                 pixel_weight=pixel_weight,
             )
-            kl_loss = VideoVAE.kl_loss(outputs.posterior_mean, outputs.posterior_logvar)
+            kl_loss = vae_kl_loss(outputs.posterior_mean, outputs.posterior_logvar, free_bits=kl_free_bits)
+            if kl_free_bits > 0.0:
+                raw_kl_loss = vae_kl_loss(outputs.posterior_mean, outputs.posterior_logvar)
+                raw_kl_losses.append(raw_kl_loss.item())
             recon_losses.append(recon_loss.item())
             kl_losses.append(kl_loss.item())
             with autocast_context():
@@ -227,6 +209,7 @@ def evaluate_video_vae(
 
     mean_recon = float(np.mean(recon_losses))
     mean_kl = float(np.mean(kl_losses))
+    mean_raw_kl = float(np.mean(raw_kl_losses)) if raw_kl_losses else mean_kl
     mean_next_frame = float(np.mean(next_frame_losses)) if next_frame_losses else 0.0
     mean_temporal_smooth = float(np.mean(temporal_smooth_losses)) if temporal_smooth_losses else 0.0
     if aggregate_losses and accelerator is not None and accelerator.num_processes > 1:
@@ -234,6 +217,7 @@ def evaluate_video_vae(
             [
                 float(np.sum(recon_losses)),
                 float(np.sum(kl_losses)),
+                float(np.sum(raw_kl_losses) if raw_kl_losses else np.sum(kl_losses)),
                 float(np.sum(next_frame_losses)),
                 float(np.sum(temporal_smooth_losses)),
                 float(len(recon_losses)),
@@ -242,11 +226,12 @@ def evaluate_video_vae(
             dtype=torch.float64,
         )
         reduced_stats = accelerator.reduce(local_stats, reduction="sum")
-        denom = max(float(reduced_stats[4].item()), 1.0)
+        denom = max(float(reduced_stats[5].item()), 1.0)
         mean_recon = float(reduced_stats[0].item() / denom)
         mean_kl = float(reduced_stats[1].item() / denom)
-        mean_next_frame = float(reduced_stats[2].item() / denom)
-        mean_temporal_smooth = float(reduced_stats[3].item() / denom)
+        mean_raw_kl = float(reduced_stats[2].item() / denom)
+        mean_next_frame = float(reduced_stats[3].item() / denom)
+        mean_temporal_smooth = float(reduced_stats[4].item() / denom)
     metrics = {
         "recon_loss": mean_recon,
         "kl_loss": mean_kl,
@@ -261,4 +246,7 @@ def evaluate_video_vae(
         metrics["next_frame_loss"] = mean_next_frame
     if temporal_smooth_weight > 0:
         metrics["temporal_smooth_loss"] = mean_temporal_smooth
+    if kl_free_bits > 0.0:
+        metrics["raw_kl_loss"] = mean_raw_kl
+        metrics["kl_free_bits"] = float(kl_free_bits)
     return metrics, preview

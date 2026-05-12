@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -26,13 +27,21 @@ if project_root_str not in sys.path:
 from src.models.gan_discriminator import build_palette_discriminator, count_trainable_parameters
 from src.data.video_frames import SUPPORTED_FRAME_SIZES
 from src.training.gan_training import LeCAMEMA, hinge_discriminator_loss, hinge_generator_loss, set_requires_grad
-from src.training.losses import focal_cross_entropy, softened_inverse_frequency_weights, spatial_weight_map, temporal_change_weight
-from src.models.video_vae import VideoVAE, _downsampled_spatial_size
+from src.training.losses import (
+    focal_cross_entropy,
+    temporal_change_weight,
+    vae_kl_loss,
+)
+from src.models.video_vae import LATENT_GRID_SIZE_CHOICES, VideoVAE, _downsampled_spatial_size, resolve_latent_grid_size
 from src.models.auxiliary_heads import (
     NextFramePredictor,
     temporal_smoothness_loss,
 )
-from src.data.normalized_dataset import NormalizedSequenceDataset, load_palette_tensor
+from src.data.normalized_dataset import (
+    NormalizedSequenceDataset,
+    has_current_normalized_index,
+    load_palette_tensor,
+)
 from src.training.palette_video_vae_training import (
     apply_palette_index_augmentation,
     evaluate_video_vae,
@@ -74,9 +83,61 @@ from src.training.training_utils import (
 
 console = Console()
 
+MODEL_NAME = "video_vae"
+DEFAULT_OUTPUT_PREFIX = "video_vae"
+MODEL_DESCRIPTION = "Train the Video VAE."
+MODEL_DISPLAY_NAME = "Video VAE"
+SCRIPT_NAME = Path(__file__).name
+MODEL_CLS = VideoVAE
+DOWNSAMPLED_SPATIAL_SIZE = _downsampled_spatial_size
+
+
+def add_model_specific_args(parser: argparse.ArgumentParser) -> None:
+    return None
+
+
+def validate_model_specific_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    return None
+
+
+def build_model_kwargs(args: argparse.Namespace, *, num_colors: int) -> dict[str, object]:
+    return {
+        "num_colors": num_colors,
+        "base_channels": args.base_channels,
+        "latent_channels": args.latent_channels,
+        "temporal_downsample": args.temporal_downsample,
+        "latent_grid_size": int(args.latent_grid_size),
+        "dropout": args.dropout,
+    }
+
+
+def build_model_config(
+    args: argparse.Namespace,
+    *,
+    num_parameters: int,
+    discriminator_num_parameters: int,
+) -> dict[str, object]:
+    latent_grid_size = int(args.latent_grid_size)
+    return {
+        "num_parameters": int(num_parameters),
+        "discriminator_parameters": int(discriminator_num_parameters),
+        "base_channels": int(args.base_channels),
+        "latent_channels": int(args.latent_channels),
+        "temporal_downsample": int(args.temporal_downsample),
+        "latent_grid_size": latent_grid_size,
+        "remove_down5_block6": latent_grid_size == 14,
+        "dropout": float(args.dropout),
+        "predictive_reconstruction": bool(args.predictive_reconstruction),
+        "predictive_max_drop_ratio": float(args.predictive_max_drop_ratio),
+        "predictive_start_step": int(args.predictive_start_step),
+        "next_frame_weight": float(args.next_frame_weight),
+        "kl_free_bits": float(args.kl_free_bits),
+        "temporal_smooth_weight": float(args.temporal_smooth_weight),
+    }
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train the Video VAE.")
+    parser = argparse.ArgumentParser(description=MODEL_DESCRIPTION)
     parser.add_argument("--data-dir", type=str, default="data/normalized")
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default=None)
@@ -98,7 +159,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=min(os.cpu_count() or 1, 16))
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--warmup-steps", type=int, default=2000, help="Linear warmup from 0 to --lr over this many steps (default: 2000)")
-    parser.add_argument("--kl-weight", type=float, default=1e-2, help="Weight for KL divergence loss term.")
+    parser.add_argument("--kl-weight", type=float, default=1e-3, help="Weight for KL divergence loss term.")
+    parser.add_argument(
+        "--kl-free-bits",
+        type=float,
+        default=0.02,
+        help="Minimum KL in nats per latent channel, averaged over batch/time/spatial dims. 0 disables free bits.",
+    )
     parser.add_argument(
         "--aux-loss-schedule",
         type=str,
@@ -109,7 +176,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--aux-loss-warmup-steps",
         type=int,
-        default=100000,
+        default=10000,
         help="Number of steps to linearly ramp the shared aux-loss scale to 1.0.",
     )
     parser.add_argument(
@@ -120,21 +187,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--max-steps", type=int, required=True)
     parser.add_argument("--eval-samples", type=int, default=1024)
-    parser.add_argument(
-        "--eval-batch-size",
-        type=int,
-        default=None,
-        help="Batch size for eval only (defaults to --batch-size).",
-    )
+    parser.add_argument("--eval-batch-size", type=int, default=None)
     parser.add_argument("--log-interval", type=int, default=20)
     parser.add_argument("--eval-interval", type=int, default=1000)
     parser.add_argument("--checkpoint-interval", type=int, default=1000)
-    parser.add_argument(
-        "--max-grad-norm",
-        type=float,
-        default=1.0,
-        help="Gradient clipping norm. Set <= 0 to disable clipping.",
-    )
+    parser.add_argument("--max-grad-norm", type=float, default=1.0, help="Gradient clipping norm. Set <= 0 to disable clipping.")
     parser.add_argument("--base-channels", type=int, default=24)
     parser.add_argument("--latent-channels", type=int, default=32)
     parser.add_argument(
@@ -146,81 +203,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--temporal-downsample",
         type=int,
-        default=1,
+        default=0,
         choices=[0, 1],
         help="Number of temporal downsamples in the VAE bottleneck (0 or 1).",
     )
     parser.add_argument(
-        "--remove-down5-block6",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Remove the deepest spatial stage (encoder down5/block6 and mirrored decoder block6/up1).",
-    )
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument(
-        "--tf16",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enable TF16 matmul precision.",
+        "--latent-grid-size",
+        type=int,
+        default=7,
+        choices=LATENT_GRID_SIZE_CHOICES,
+        help="Spatial latent grid size for 224x224 inputs (7 or 14).",
     )
     parser.add_argument(
-        "--onehot-dtype",
-        type=str,
-        default="bfloat16",
-        choices=["float32", "float16", "bfloat16"],
-        help="Dtype for one-hot input tensors (reduces memory vs float32 when using float16/bfloat16).",
+        "--predictive-reconstruction",
+        action="store_true",
+        help="Encode only a random observed prefix and train the decoder to reconstruct the full clip.",
     )
     parser.add_argument(
-        "--mixed-precision",
-        type=str,
-        default="bf16",
-        choices=["no", "fp16", "bf16"],
-        help="Mixed precision mode passed to Accelerator.",
-    )
-    parser.add_argument(
-        "--compile",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Compile the Video VAE with torch.compile.",
-    )
-    parser.add_argument("--focal-gamma", type=float, default=1.3,
-                        help="Focal loss gamma (0 = standard cross-entropy, 2 = typical focal)")
-    parser.add_argument(
-        "--use-class-weights",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable class-weighted reconstruction loss using distribution JSON from --data-dir.",
-    )
-    parser.add_argument(
-        "--class-weights-file",
-        type=str,
-        default="palette_distribution.json",
-        help="Distribution JSON filename in --data-dir containing class counts/probabilities.",
-    )
-    parser.add_argument(
-        "--class-weight-soften",
+        "--predictive-max-drop-ratio",
         type=float,
-        default=0.1,
-        help="Softening exponent for inverse-frequency weights (0=uniform, 1=full inverse-frequency).",
+        default=0.3,
+        help="Maximum fraction of suffix latent groups to drop for predictive reconstruction.",
     )
     parser.add_argument(
-        "--class-weight-radius",
-        type=float,
-        default=3.0,
-        help="Spatial LogSumExp pooling radius for per-pixel class weights (0=disabled).",
+        "--predictive-start-step",
+        type=int,
+        default=0,
+        help="Global step at which predictive reconstruction starts when enabled.",
     )
-    parser.add_argument(
-        "--class-weight-hardness",
-        type=float,
-        default=20.0,
-        help="LogSumExp hardness β for spatial class-weight pooling (higher=closer to local max).",
-    )
-    parser.add_argument(
-        "--class-weight-temporal-ema",
-        type=float,
-        default=0.9,
-        help="Causal max-decay persistence for spatial weight map (0=disabled, 0.9=strong carry-over).",
-    )
+    parser.add_argument("--focal-gamma", type=float, default=1.5, help="Focal loss gamma (0 = standard cross-entropy, 2 = typical focal)")
     parser.add_argument(
         "--temporal-change-boost",
         type=float,
@@ -230,7 +241,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--palette-aug-sample-prob",
         type=float,
-        default=0.5,
+        default=0.3,
         help="Per-sample probability of applying any palette augmentation at all.",
     )
     parser.add_argument(
@@ -248,7 +259,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--use-gan",
         action="store_true",
-        help="Enable adversarial training with a compact 3D discriminator.",
+        help="Enable adversarial training with a compact discriminator.",
     )
     parser.add_argument(
         "--gan-weight",
@@ -265,7 +276,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--gan-start-step",
         type=int,
-        default=100000,
+        default=10000,
         help="Global step to start GAN updates.",
     )
     parser.add_argument(
@@ -276,6 +287,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Discriminator size preset.",
     )
     parser.add_argument(
+        "--gan-discriminator-mode",
+        type=str,
+        default="2d",
+        choices=["3d", "2d"],
+        help="Discriminator input mode: 3d scores full clips, 2d scores independent frames.",
+    )
+    parser.add_argument(
         "--gan-hard-fake",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -284,7 +302,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--gan-label-smoothing",
         type=float,
-        default=0.01,
+        default=0.0,
         help="Uniform smoothing applied to both real and fake discriminator inputs (0=disabled).",
     )
     parser.add_argument(
@@ -317,29 +335,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.01,
         help="Weight for temporal smoothness loss (0=disabled).",
     )
-    parser.add_argument("--num-actions", type=int, default=42,
-                        help="Number of discrete actions for next-frame predictor embedding.")
-    parser.add_argument("--action-embed-dim", type=int, default=16,
-                        help="Action embedding dimension for next-frame predictor.")
-    parser.add_argument("--next-frame-hidden-dim", type=int, default=128,
-                        help="Hidden dim for next-frame predictor MLP.")
+    parser.add_argument("--num-actions", type=int, default=42, help="Number of discrete actions for next-frame predictor embedding.")
+    parser.add_argument("--action-embed-dim", type=int, default=16, help="Action embedding dimension for next-frame predictor.")
+    parser.add_argument("--next-frame-hidden-dim", type=int, default=128, help="Hidden dim for next-frame predictor MLP.")
+
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--tf16",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable TF16 matmul precision.",
+    )
+    parser.add_argument(
+        "--onehot-dtype",
+        type=str,
+        default="bfloat16",
+        choices=["float32", "float16", "bfloat16"],
+        help="Dtype for one-hot input tensors (reduces memory vs float32 when using float16/bfloat16).",
+    )
+    parser.add_argument(
+        "--mixed-precision",
+        type=str,
+        default="bf16",
+        choices=["no", "fp16", "bf16"],
+        help="Mixed precision mode passed to Accelerator.",
+    )
+    parser.add_argument(
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=f"Compile the {MODEL_DISPLAY_NAME} with torch.compile.",
+    )
 
     parser.add_argument("--resume-from", type=str, default=None)
     add_resume_scheduler_args(parser, default_tail_final_lr_scale=0.25)
     add_mlflow_args(parser)
+    add_model_specific_args(parser)
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
-    removed_flags = {
-        "--global-mixing",
-        "--no-global-mixing",
-        "--global-mixing-mode",
-        "--global-mixing-hidden-channels",
-    }
-    used_removed_flags = [flag for flag in raw_argv if flag in removed_flags]
-    if used_removed_flags:
-        parser.error(
-            "Removed arguments: "
-            + ", ".join(used_removed_flags)
-        )
     args = parser.parse_args(raw_argv)
     try:
         args.mlflow_tags = parse_mlflow_tags(args.mlflow_tag)
@@ -363,48 +395,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--palette-aug-prob must be in [0, 1]")
     if not (0.0 <= args.dropout < 1.0):
         parser.error("--dropout must be in [0, 1)")
+    if not (0.0 <= args.predictive_max_drop_ratio <= 1.0):
+        parser.error("--predictive-max-drop-ratio must be in [0, 1]")
+    if args.predictive_start_step < 0:
+        parser.error("--predictive-start-step must be >= 0")
     if not (0.0 <= args.gan_label_smoothing < 1.0):
         parser.error("--gan-label-smoothing must be in [0, 1)")
+    validate_model_specific_args(parser, args)
     validate_resume_scheduler_args(parser, args)
     return args
-
-
-def load_class_weights(
-    data_dir: str,
-    *,
-    num_classes: int,
-    filename: str,
-    soften: float,
-    device: torch.device,
-) -> torch.Tensor:
-    dist_path = Path(data_dir) / filename
-    if not dist_path.is_file():
-        raise FileNotFoundError(
-            f"Class weight distribution file not found: {dist_path}. "
-            "Run scripts/normalize.py first or disable --use-class-weights."
-        )
-
-    with dist_path.open() as handle:
-        dist = json.load(handle)
-
-    counts_data = dist.get("counts")
-    probs_data = dist.get("probabilities")
-    if counts_data is not None:
-        counts = torch.tensor(counts_data, dtype=torch.float32)
-    elif probs_data is not None:
-        counts = torch.tensor(probs_data, dtype=torch.float32)
-    else:
-        raise ValueError(
-            f"{dist_path} must contain either 'counts' or 'probabilities'"
-        )
-
-    if counts.ndim != 1 or counts.numel() != num_classes:
-        raise ValueError(
-            f"{dist_path} has {counts.numel()} classes but model expects {num_classes}"
-        )
-
-    weights = softened_inverse_frequency_weights(counts, soften=soften)
-    return weights.to(device)
 
 
 def load_palette_probabilities(
@@ -476,6 +475,52 @@ def smooth_palette_video_for_discriminator(video: torch.Tensor, *, smoothing: fl
     keep_prob = video.new_tensor(1.0 - smoothing)
     uniform_prob = video.new_tensor(smoothing / video.shape[1])
     return video * keep_prob + uniform_prob
+
+
+def palette_video_for_discriminator(video: torch.Tensor, *, mode: str) -> torch.Tensor:
+    if mode == "3d":
+        return video
+    if mode == "2d":
+        if video.ndim != 5:
+            raise ValueError(f"Expected palette video shape (B, C, T, H, W), got {tuple(video.shape)}")
+        batch_size, channels, frames, height, width = video.shape
+        return video.movedim(1, 2).reshape(batch_size * frames, channels, height, width)
+    raise ValueError(f"Unsupported GAN discriminator mode: {mode}")
+
+
+def save_random_train_preview(
+    path: Path,
+    *,
+    model: torch.nn.Module,
+    train_dataset: torch.utils.data.Dataset,
+    device: torch.device,
+    num_colors: int,
+    onehot_dtype: torch.dtype,
+    palette: torch.Tensor,
+    max_frames: int,
+    accelerator: Accelerator,
+) -> None:
+    train_index = int(np.random.randint(len(train_dataset)))
+    train_sample = train_dataset[train_index]
+    train_frames = train_sample["frames"].unsqueeze(0).to(device, non_blocking=True).long()
+    train_input = frames_to_one_hot(train_frames, num_colors, dtype=onehot_dtype)
+
+    preview_model = accelerator.unwrap_model(model)
+    was_training = preview_model.training
+    preview_model.eval()
+    try:
+        with torch.no_grad(), accelerator.autocast():
+            train_outputs = preview_model(train_input, sample_posterior=False)
+        save_video_preview(
+            path,
+            train_frames.detach().cpu(),
+            train_outputs.logits.detach().cpu(),
+            palette,
+            max_frames=max_frames,
+        )
+    finally:
+        preview_model.train(was_training)
+        del train_input, train_frames, train_sample
 
 
 def save_training_state(
@@ -575,7 +620,7 @@ def _format_resume_optimizer_mismatch(
         f"base_channels={int(args.base_channels)}, "
         f"latent_channels={int(args.latent_channels)}, "
         f"temporal_downsample={int(args.temporal_downsample)}, "
-        f"remove_down5_block6={bool(args.remove_down5_block6)}"
+        f"latent_grid_size={int(args.latent_grid_size)}"
     )
     lines.append(
         "Checkpoint state keys: "
@@ -587,14 +632,19 @@ def _format_resume_optimizer_mismatch(
     if training_cfg is not None:
         tracked_keys = [
             "use_gan",
+            "gan_discriminator_mode",
+            "predictive_reconstruction",
+            "predictive_max_drop_ratio",
+            "predictive_start_step",
             "aux_loss_schedule",
             "aux_loss_warmup_steps",
             "aux_loss_start_scale",
+            "kl_free_bits",
             "next_frame_weight",
             "base_channels",
             "latent_channels",
             "temporal_downsample",
-            "remove_down5_block6",
+            "latent_grid_size",
             "num_actions",
             "action_embed_dim",
             "next_frame_hidden_dim",
@@ -604,7 +654,10 @@ def _format_resume_optimizer_mismatch(
             if not hasattr(args, key):
                 continue
             current_value = getattr(args, key)
-            checkpoint_value = training_cfg.get(key)
+            if key == "latent_grid_size":
+                checkpoint_value = resolve_latent_grid_size(training_cfg)
+            else:
+                checkpoint_value = training_cfg.get(key)
             if checkpoint_value is None:
                 continue
             if current_value != checkpoint_value:
@@ -639,7 +692,8 @@ def _format_resume_discriminator_optimizer_mismatch(
         f"Current discriminator optimizer param_groups={len(current_sizes)} sizes={current_sizes}",
         f"Checkpoint discriminator optimizer param_groups={len(checkpoint_sizes)} sizes={checkpoint_sizes}",
         "This usually means discriminator architecture or GAN settings changed.",
-        f"Current GAN flags: use_gan={bool(args.use_gan)}, gan_target_size={args.gan_target_size}, use_lecam={bool(args.use_lecam)}",
+        f"Current GAN flags: use_gan={bool(args.use_gan)}, gan_target_size={args.gan_target_size}, "
+        f"gan_discriminator_mode={args.gan_discriminator_mode}, use_lecam={bool(args.use_lecam)}",
         "Use the same GAN flags as the original run, or restart without --resume-from.",
     ]
     return "\n".join(lines)
@@ -649,6 +703,8 @@ def main() -> None:
     args = parse_args()
     if args.use_lecam and not args.use_gan:
         raise SystemExit("--use-lecam requires --use-gan")
+    if args.kl_free_bits < 0.0:
+        raise SystemExit("--kl-free-bits must be >= 0")
     if not (0.0 < args.lecam_decay < 1.0):
         raise SystemExit("--lecam-decay must be in (0, 1)")
     seed_everything(args.seed)
@@ -658,14 +714,16 @@ def main() -> None:
         output_dir=args.output_dir,
         resume_from=args.resume_from,
         run_name=args.run_name,
-        default_prefix="video_vae",
+        default_prefix=DEFAULT_OUTPUT_PREFIX,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    ddp_find_unused_parameters = bool(args.predictive_reconstruction and args.predictive_start_step > 0)
     runtime = create_accelerator_runtime(
         output_dir=output_dir,
         mixed_precision=args.mixed_precision,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
+        find_unused_parameters=ddp_find_unused_parameters,
     )
     accelerator = runtime.accelerator
     device = runtime.device
@@ -691,6 +749,8 @@ def main() -> None:
     onehot_dtype = onehot_dtype_map[args.onehot_dtype]
     if args.mixed_precision != "no" and is_main_process:
         console.print(f"[mixed-precision] Enabled ({args.mixed_precision})")
+    if ddp_find_unused_parameters and is_main_process:
+        console.print("[ddp] Enabled find_unused_parameters for delayed predictive reconstruction")
 
     system_info = collect_system_info()
     if is_main_process:
@@ -727,7 +787,18 @@ def main() -> None:
                 f"[dataset:{stage_label}] Building sequence index at {frame_size}x{frame_size} "
                 "(can take a few minutes on large runs)..."
             )
-        with accelerator.main_process_first():
+        dataset_index_is_cached = has_current_normalized_index(args.data_dir)
+        if is_main_process and dataset_index_is_cached and accelerator.num_processes > 1:
+            console.print(
+                f"[dataset:{stage_label}] Cached index is current; loading per-rank RAM datasets concurrently."
+            )
+
+        dataset_context = (
+            nullcontext()
+            if dataset_index_is_cached
+            else accelerator.main_process_first()
+        )
+        with dataset_context:
             stage_dataset = NormalizedSequenceDataset(
                 data_dir=args.data_dir,
                 clip_frames=args.clip_frames,
@@ -811,28 +882,6 @@ def main() -> None:
     num_colors = palette.shape[0]
     if is_main_process:
         console.print(f"[palette] Loaded {num_colors} colours from {palette_path}")
-    class_weight = None
-    if args.use_class_weights:
-        class_weight = load_class_weights(
-            args.data_dir,
-            num_classes=num_colors,
-            filename=args.class_weights_file,
-            soften=args.class_weight_soften,
-            device=device,
-        )
-        if is_main_process:
-            console.print(
-                "[class-weights] Enabled from "
-                f"{Path(args.data_dir) / args.class_weights_file} "
-                f"(soften={args.class_weight_soften:.2f}, "
-                f"min={class_weight.min().item():.3f}, max={class_weight.max().item():.3f})"
-            )
-            if args.class_weight_radius >= 0.5:
-                console.print(
-                    f"[class-weights] Spatial LogSumExp pooling: "
-                    f"radius={args.class_weight_radius:.1f}, hardness={args.class_weight_hardness:.1f}"
-                    + (f", temporal_ema={args.class_weight_temporal_ema:.2f}" if args.class_weight_temporal_ema > 0 else "")
-                )
     if args.temporal_change_boost > 0 and is_main_process:
         console.print(f"[temporal-change] Boost={args.temporal_change_boost:.2f}")
     palette_aug_probs = None
@@ -850,14 +899,8 @@ def main() -> None:
                 f"(sample_p={args.palette_aug_sample_prob:.3f}, pixel_p={args.palette_aug_prob:.3f}, "
                 f"min={palette_aug_probs.min().item():.4f}, max={palette_aug_probs.max().item():.4f})"
             )
-    model = VideoVAE(
-        num_colors=num_colors,
-        base_channels=args.base_channels,
-        latent_channels=args.latent_channels,
-        temporal_downsample=args.temporal_downsample,
-        remove_down5_block6=args.remove_down5_block6,
-        dropout=args.dropout,
-    ).to(device)
+    model = MODEL_CLS(**build_model_kwargs(args, num_colors=num_colors)).to(device)
+    model.predictive_latent_pad.requires_grad_(bool(args.predictive_reconstruction))
     discriminator = None
     discriminator_optimizer = None
     lecam_ema = None
@@ -866,13 +909,14 @@ def main() -> None:
         discriminator = build_palette_discriminator(
             num_colors,
             target_size=args.gan_target_size,
+            mode=args.gan_discriminator_mode,
         ).to(device)
         discriminator_num_parameters = count_trainable_parameters(discriminator)
         if args.use_lecam:
             lecam_ema = LeCAMEMA(decay=args.lecam_decay)
         if is_main_process:
             console.print(
-                f"[gan] Enabled discriminator {args.gan_target_size} "
+                f"[gan] Enabled {args.gan_discriminator_mode} discriminator {args.gan_target_size} "
                 f"({discriminator_num_parameters:,} params), "
                 f"gan_weight={args.gan_weight}, gan_lr={args.gan_lr:.2e}, "
                 f"gan_start_step={args.gan_start_step}, "
@@ -886,13 +930,13 @@ def main() -> None:
     if use_aux_actions:
         next_frame_predictor = NextFramePredictor(
             latent_dim=args.latent_channels,
-            latent_height=_downsampled_spatial_size(
+            latent_height=DOWNSAMPLED_SPATIAL_SIZE(
                 frame_height,
-                remove_down5_block6=args.remove_down5_block6,
+                latent_grid_size=int(args.latent_grid_size),
             ),
-            latent_width=_downsampled_spatial_size(
+            latent_width=DOWNSAMPLED_SPATIAL_SIZE(
                 frame_width,
-                remove_down5_block6=args.remove_down5_block6,
+                latent_grid_size=int(args.latent_grid_size),
             ),
             num_actions=args.num_actions,
             action_embed_dim=args.action_embed_dim,
@@ -906,6 +950,12 @@ def main() -> None:
             )
     if args.temporal_smooth_weight > 0 and is_main_process:
         console.print(f"[aux] Temporal smoothness enabled, weight={args.temporal_smooth_weight}")
+    if args.predictive_reconstruction and is_main_process:
+        console.print(
+            "[predictive] Enabled predictive reconstruction: "
+            f"max_drop_ratio={args.predictive_max_drop_ratio:.3f}, "
+            f"start_step={args.predictive_start_step}"
+        )
     if aux_loss_terms_enabled and is_main_process:
         if args.aux_loss_schedule == "constant":
             console.print("[aux-scheduler] Constant scale=1.0 for KL and auxiliary losses")
@@ -939,8 +989,16 @@ def main() -> None:
 
     num_parameters = int(sum(parameter.numel() for parameter in model.parameters()))
 
-    # Collect all trainable params: model + auxiliary heads
-    all_params = list(model.parameters())
+    # Collect all trainable params: model + auxiliary heads. The predictive pad
+    # token is only trained when the predictive objective is enabled.
+    if args.predictive_reconstruction:
+        all_params = list(model.parameters())
+    else:
+        all_params = [
+            parameter
+            for name, parameter in model.named_parameters()
+            if not name.endswith("predictive_latent_pad")
+        ]
     if next_frame_predictor is not None:
         all_params += list(next_frame_predictor.parameters())
     optimizer = AdamW(all_params, lr=args.lr)
@@ -1057,7 +1115,7 @@ def main() -> None:
     train_iter = infinite_batches(train_loader)
 
     config = build_trainer_config(
-        model_name="video_vae",
+        model_name=MODEL_NAME,
         args=args,
         device=device,
         mixed_precision=args.mixed_precision,
@@ -1070,17 +1128,11 @@ def main() -> None:
             "source_frame_height": int(source_frame_height or frame_height),
             "source_frame_width": int(source_frame_width or frame_width),
         },
-        model={
-            "num_parameters": int(num_parameters),
-            "discriminator_parameters": int(discriminator_num_parameters),
-            "base_channels": int(args.base_channels),
-            "latent_channels": int(args.latent_channels),
-            "temporal_downsample": int(args.temporal_downsample),
-            "remove_down5_block6": bool(args.remove_down5_block6),
-            "dropout": float(args.dropout),
-            "next_frame_weight": float(args.next_frame_weight),
-            "temporal_smooth_weight": float(args.temporal_smooth_weight),
-        },
+        model=build_model_config(
+            args,
+            num_parameters=num_parameters,
+            discriminator_num_parameters=discriminator_num_parameters,
+        ),
     )
     mlflow_run = MLflowRun.create(
         enabled=is_main_process and args.mlflow,
@@ -1088,8 +1140,8 @@ def main() -> None:
         run_name=args.mlflow_run_name or args.run_name or output_dir.name,
         tracking_uri=args.mlflow_tracking_uri,
         tags={
-            "model_name": "video_vae",
-            "script": Path(__file__).name,
+            "model_name": MODEL_NAME,
+            "script": SCRIPT_NAME,
             "output_dir": str(output_dir),
             **args.mlflow_tags,
         },
@@ -1101,7 +1153,7 @@ def main() -> None:
         console.print(f"Config saved to {output_dir / 'config.json'}")
         console.print(json.dumps(config, indent=2))
 
-        console.print(f"Training Video VAE on {len(train_dataset)} samples")
+        console.print(f"Training {MODEL_DISPLAY_NAME} on {len(train_dataset)} samples")
         console.print(f"Output directory: {output_dir}")
         console.print(f"Device: {device}")
         console.print(f"Model parameters: {num_parameters:,}")
@@ -1142,15 +1194,20 @@ def main() -> None:
             gan_lecam_reg_value = 0.0
             next_frame_loss_value = 0.0
             temporal_smooth_loss_value = 0.0
+            raw_kl_loss_value = 0.0
+            predictive_active = args.predictive_reconstruction and step >= args.predictive_start_step
 
             # Accumulators for logging (averaged across micro-steps).
             accum_steps = args.gradient_accumulation_steps
             accum_loss_sum = 0.0
             accum_recon_sum = 0.0
             accum_kl_sum = 0.0
+            accum_raw_kl_sum = 0.0
             accum_nf_sum = 0.0
             accum_ts_sum = 0.0
             accum_gen_adv_sum = 0.0
+            accum_observed_frame_sum = 0.0
+            accum_dropped_latent_sum = 0.0
             grad_norm = 0.0
             fake_video_detached = None
             discriminator_real_inputs: torch.Tensor | None = None
@@ -1180,50 +1237,36 @@ def main() -> None:
 
                 with accelerator.accumulate(model):
                     with accelerator.autocast():
-                        outputs = model(input_frames)
+                        outputs = model(
+                            input_frames,
+                            predictive_reconstruction=predictive_active,
+                            predictive_max_drop_ratio=args.predictive_max_drop_ratio,
+                        )
                     target_frames = frames.long()
                     recon_logits = outputs.logits
                     recon_targets = target_frames
 
-                    # Build per-pixel weight combining class weights + temporal change boost,
-                    # then spatially smooth.  Temporal change boost is added independently
-                    # of class weight so that *any* pixel change is upweighted.
                     pixel_weight = None
-                    if class_weight is not None or args.temporal_change_boost > 0:
-                        # Start with per-pixel class weights (or ones if no class weight).
-                        if class_weight is not None:
-                            raw_cw = class_weight.to(target_frames.device)[target_frames]  # (B, T, H, W)
-                        else:
-                            raw_cw = torch.ones_like(target_frames, dtype=torch.float32)
-
-                        # Add temporal change boost independently.
-                        if args.temporal_change_boost > 0:
-                            tc = temporal_change_weight(target_frames, boost=args.temporal_change_boost)
-                            # tc has base 1 + boost*changed; extract just the delta
-                            # and add it to the class weights.
-                            raw_cw = raw_cw + args.temporal_change_boost * (tc - 1.0)
-
-                        # Spatially smooth the combined map.
-                        if class_weight is not None and args.class_weight_radius >= 0.5:
-                            pixel_weight = spatial_weight_map(
-                                target_frames, class_weight,
-                                radius=args.class_weight_radius,
-                                hardness=args.class_weight_hardness,
-                                temporal_ema=args.class_weight_temporal_ema,
-                                per_pixel_weight=raw_cw,
-                            )
-                        else:
-                            pixel_weight = raw_cw
+                    if args.temporal_change_boost > 0:
+                        pixel_weight = temporal_change_weight(target_frames, boost=args.temporal_change_boost)
 
                     # Upcast to float32 for numerically stable loss computation.
                     recon_loss = focal_cross_entropy(
                         recon_logits.float(),
                         recon_targets,
                         gamma=args.focal_gamma,
-                        class_weight=class_weight if args.class_weight_radius < 0.5 else None,
                         pixel_weight=pixel_weight,
                     )
-                    kl_loss = VideoVAE.kl_loss(outputs.posterior_mean.float(), outputs.posterior_logvar.float())
+                    kl_loss = vae_kl_loss(
+                        outputs.posterior_mean.float(),
+                        outputs.posterior_logvar.float(),
+                        free_bits=args.kl_free_bits,
+                    )
+                    if args.kl_free_bits > 0.0:
+                        raw_kl_loss = vae_kl_loss(
+                            outputs.posterior_mean.detach().float(),
+                            outputs.posterior_logvar.detach().float(),
+                        )
                     loss = recon_loss + effective_kl_weight * kl_loss
 
                     # --- Auxiliary losses ---
@@ -1251,6 +1294,10 @@ def main() -> None:
                             discriminator_real_inputs,
                             smoothing=args.gan_label_smoothing,
                         )
+                        discriminator_real_inputs = palette_video_for_discriminator(
+                            discriminator_real_inputs,
+                            mode=args.gan_discriminator_mode,
+                        )
                         set_requires_grad(discriminator, False)
                         with accelerator.autocast():
                             if args.gan_hard_fake:
@@ -1260,6 +1307,10 @@ def main() -> None:
                             fake_video = smooth_palette_video_for_discriminator(
                                 fake_video,
                                 smoothing=args.gan_label_smoothing,
+                            )
+                            fake_video = palette_video_for_discriminator(
+                                fake_video,
+                                mode=args.gan_discriminator_mode,
                             )
                             gen_adv_loss = hinge_generator_loss(discriminator(fake_video))
                         fake_video_detached = fake_video.detach()
@@ -1280,10 +1331,15 @@ def main() -> None:
                 accum_loss_sum += loss.item()
                 accum_recon_sum += recon_loss.item()
                 accum_kl_sum += kl_loss.item()
+                if args.kl_free_bits > 0.0:
+                    accum_raw_kl_sum += raw_kl_loss.item()  # type: ignore[possibly-undefined]
                 if next_frame_predictor is not None and effective_next_frame_weight > 0:
                     accum_nf_sum += next_frame_loss.item()  # type: ignore[possibly-undefined]
                 if effective_temporal_smooth_weight > 0:
                     accum_ts_sum += temporal_loss.item()  # type: ignore[possibly-undefined]
+                if predictive_active:
+                    accum_observed_frame_sum += float(getattr(outputs, "observed_frames", frames.shape[1]))
+                    accum_dropped_latent_sum += float(getattr(outputs, "dropped_latents", 0))
 
                 del outputs, recon_logits, recon_targets, target_frames
 
@@ -1294,9 +1350,12 @@ def main() -> None:
             avg_loss = accum_loss_sum / accum_steps
             avg_recon = accum_recon_sum / accum_steps
             avg_kl = accum_kl_sum / accum_steps
+            raw_kl_loss_value = accum_raw_kl_sum / accum_steps if args.kl_free_bits > 0.0 else avg_kl
             next_frame_loss_value = accum_nf_sum / accum_steps
             temporal_smooth_loss_value = accum_ts_sum / accum_steps
             gan_gen_loss_value = accum_gen_adv_sum / accum_steps
+            predictive_observed_frames = accum_observed_frame_sum / accum_steps if predictive_active else 0.0
+            predictive_dropped_latents = accum_dropped_latent_sum / accum_steps if predictive_active else 0.0
 
             # GAN discriminator step (once per optimizer step, using last micro-batch data).
             if gan_active and discriminator is not None and discriminator_optimizer is not None:
@@ -1346,6 +1405,8 @@ def main() -> None:
                     status += f" temp={stats['gpu_temp_c']:.0f}C"
                 if bytes_per_sample is not None:
                     status += f" MB/s={(samples_per_second * bytes_per_sample) / 2**20:.0f}"
+                if predictive_active:
+                    status += f" pred_obs={predictive_observed_frames:.0f} pred_drop={predictive_dropped_latents:.1f}"
                 if gan_active:
                     status += f" g_adv={gan_gen_loss_value:.4f} d={gan_discr_loss_value:.4f}"
                     if args.use_lecam:
@@ -1378,9 +1439,16 @@ def main() -> None:
                     "samples_per_sec": round(samples_per_second, 1),
                     "steps_per_sec": round(steps_per_second, 2),
                 }
+                if args.kl_free_bits > 0.0:
+                    train_row["raw_kl_loss"] = raw_kl_loss_value
+                    train_row["kl_free_bits"] = float(args.kl_free_bits)
                 train_row.update(gpu_stats(device))
                 if bytes_per_sample is not None:
                     train_row["throughput_mb_per_sec"] = round((samples_per_second * bytes_per_sample) / 2**20, 1)
+                if predictive_active:
+                    train_row["predictive_reconstruction"] = 1.0
+                    train_row["predictive_observed_frames"] = predictive_observed_frames
+                    train_row["predictive_dropped_latents"] = predictive_dropped_latents
                 if gan_active:
                     train_row.update(
                         {
@@ -1449,12 +1517,9 @@ def main() -> None:
                         device=device,
                         num_colors=num_colors,
                         kl_weight=effective_kl_weight,
+                        kl_free_bits=args.kl_free_bits,
                         onehot_dtype=onehot_dtype,
                         focal_gamma=args.focal_gamma,
-                        class_weight=class_weight,
-                        class_weight_radius=args.class_weight_radius,
-                        class_weight_hardness=args.class_weight_hardness,
-                        class_weight_temporal_ema=args.class_weight_temporal_ema,
                         temporal_change_boost=args.temporal_change_boost,
                         next_frame_predictor=next_frame_predictor,
                         next_frame_weight=effective_next_frame_weight,
@@ -1476,6 +1541,8 @@ def main() -> None:
                         eval_metrics["lr"] = float(scheduler.get_last_lr()[0])
                         eval_metrics["aux_loss_scale"] = aux_scale
                         eval_metrics["effective_kl_weight"] = effective_kl_weight
+                        if args.kl_free_bits > 0.0:
+                            eval_metrics["kl_free_bits"] = float(args.kl_free_bits)
                         eval_metrics["train_grad_norm"] = grad_norm
                         if next_frame_predictor is not None:
                             eval_metrics["effective_next_frame_weight"] = effective_next_frame_weight
@@ -1499,28 +1566,23 @@ def main() -> None:
                                 max_frames=args.clip_frames,
                             )
 
-                        # Avoid desynchronizing data iteration across processes during distributed training.
-                        if accelerator.num_processes == 1:
-                            with torch.no_grad():
-                                try:
-                                    train_batch = next(train_iter)
-                                    train_frames = train_batch["frames"][:1].to(device, non_blocking=True).long()
-                                    train_input = frames_to_one_hot(train_frames, num_colors, dtype=onehot_dtype)
-                                    with accelerator.autocast():
-                                        train_outputs = model(train_input, sample_posterior=False)
-                                    save_video_preview(
-                                        preview_path(output_dir, split="train", step=step),
-                                        train_frames.detach().cpu(),
-                                        train_outputs.logits.detach().cpu(),
-                                        palette,
-                                        max_frames=args.clip_frames,
-                                    )
-                                    del train_outputs, train_frames, train_batch
-                                except torch.cuda.OutOfMemoryError:
-                                    log_console.print("[eval][OOM] Train preview OOM; skipping preview image.")
-                                    if torch.cuda.is_available():
-                                        gc.collect()
-                                        torch.cuda.empty_cache()
+                        try:
+                            save_random_train_preview(
+                                preview_path(output_dir, split="train", step=step),
+                                model=model,
+                                train_dataset=train_dataset,
+                                device=device,
+                                num_colors=num_colors,
+                                onehot_dtype=onehot_dtype,
+                                palette=palette,
+                                max_frames=args.clip_frames,
+                                accelerator=accelerator,
+                            )
+                        except torch.cuda.OutOfMemoryError:
+                            log_console.print("[eval][OOM] Train preview OOM; skipping preview image.")
+                            if torch.cuda.is_available():
+                                gc.collect()
+                                torch.cuda.empty_cache()
 
                         if eval_metrics["loss"] < best_eval:
                             best_eval = eval_metrics["loss"]
