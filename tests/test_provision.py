@@ -48,6 +48,10 @@ def _make_instance(
     dph_total=0.5,
     dlperf=50.0,
     geolocation="US",
+    inet_down=1000,
+    inet_up=1000,
+    reliability=0.98,
+    cuda_max_good=13.0,
     gpu_util=80,
     gpu_temp=65,
     cpu_util=40,
@@ -72,6 +76,10 @@ def _make_instance(
         "dlperf": dlperf,
         "storage_cost": 0.15,
         "geolocation": geolocation,
+        "inet_down": inet_down,
+        "inet_up": inet_up,
+        "reliability": reliability,
+        "cuda_max_good": cuda_max_good,
         "num_gpus": 1,
         "gpu_util": gpu_util,
         "gpu_temp": gpu_temp,
@@ -96,8 +104,28 @@ SAMPLE_OFFER = {
     "dlperf": 60.0,
     "storage_cost": 0.15,
     "geolocation": "US",
+    "inet_down": 1000,
+    "inet_up": 500,
+    "reliability": 0.97,
+    "cuda_max_good": 13.0,
     "num_gpus": 1,
 }
+
+
+def _make_up_args(**overrides):
+    args = {
+        "disk": 50,
+        "image": "pytorch/pytorch",
+        "timeout": 600,
+        "sort": "price",
+        "gpu": None,
+        "all": False,
+        "min_vram_gb": None,
+        "min_dlp_per_dollar": None,
+        "num_gpus": provision.DEFAULT_NUM_GPUS_ARG,
+    }
+    args.update(overrides)
+    return argparse.Namespace(**args)
 
 
 # ── _api_key ─────────────────────────────────────────────────────
@@ -190,6 +218,11 @@ class TestPrintTable:
         # Separator should match longest value width
         sep_line = out.strip().split("\n")[1]
         assert len(sep_line.strip()) >= len("longer_value")
+
+    def test_none_values_render_as_question_mark(self, capsys):
+        provision._print_table(("A",), [(None,)])
+        out = capsys.readouterr().out
+        assert "?" in out
 
 
 # ── _read_existing_config / _write_config ────────────────────────
@@ -481,10 +514,7 @@ class TestCmdUp:
         mock_wait.return_value = [inst]
         mock_inst.return_value = [inst]
 
-        args = argparse.Namespace(
-            disk=50, image="pytorch/pytorch", timeout=600,
-            sort="price", gpu=None,
-        )
+        args = _make_up_args()
         with mock.patch("builtins.input", side_effect=["1", "y"]):
             provision.cmd_up(api_key, args)
         mock_create.assert_called_once()
@@ -493,10 +523,7 @@ class TestCmdUp:
     @mock.patch.object(provision, "_search")
     def test_no_offers_exits(self, mock_search, api_key, capsys):
         mock_search.return_value = []
-        args = argparse.Namespace(
-            disk=50, image="pytorch/pytorch", timeout=600,
-            sort="price", gpu=None,
-        )
+        args = _make_up_args()
         with pytest.raises(SystemExit, match="No matching"):
             provision.cmd_up(api_key, args)
 
@@ -506,23 +533,34 @@ class TestCmdUp:
         mock_search.return_value = [SAMPLE_OFFER]
         mock_create.return_value = {"success": False, "error": "out of stock"}
 
-        args = argparse.Namespace(
-            disk=50, image="pytorch/pytorch", timeout=600,
-            sort="price", gpu=None,
-        )
+        args = _make_up_args()
         with mock.patch("builtins.input", side_effect=["1", "y"]):
             with pytest.raises(SystemExit, match="No instances created"):
                 provision.cmd_up(api_key, args)
 
     @mock.patch.object(provision, "_search")
     def test_invalid_disk_exits(self, mock_search, api_key):
-        args = argparse.Namespace(
-            disk=0, image="pytorch/pytorch", timeout=600,
-            sort="price", gpu=None,
-        )
+        args = _make_up_args(disk=0)
         with pytest.raises(SystemExit, match="Disk size must be a positive integer"):
             provision.cmd_up(api_key, args)
         mock_search.assert_not_called()
+
+    @mock.patch.object(provision, "_search")
+    def test_output_includes_network_and_system_columns(self, mock_search, api_key, capsys):
+        mock_search.return_value = [SAMPLE_OFFER]
+        args = _make_up_args()
+        with mock.patch("builtins.input", side_effect=["1", "n"]):
+            with pytest.raises(SystemExit, match="Aborted"):
+                provision.cmd_up(api_key, args)
+        out = capsys.readouterr().out
+        assert "Down" in out
+        assert "Up" in out
+        assert "Rel" in out
+        assert "CUDA" in out
+        assert "125" in out
+        assert "62" in out
+        assert "97%" in out
+        assert "13.0" in out
 
 
 # ── _wait ────────────────────────────────────────────────────────

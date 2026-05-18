@@ -8,6 +8,7 @@ Usage:
     python remote/provision.py up --sort dlperf_per_dollar  # sort by DL perf per dollar
     python remote/provision.py up --gpu RTX_5090   # filter by GPU type
     python remote/provision.py up --min-vram-gb 48 # require at least 48 GB VRAM
+    python remote/provision.py up --min-dlp-per-dollar 100  # require at least 100 DLP/$
     python remote/provision.py up --num-gpus 2     # require 2 GPUs per instance
     python remote/provision.py up --num-gpus any   # allow any GPU count
     python remote/provision.py ls                  # show running instances
@@ -52,6 +53,27 @@ FILTERS = {
     "verified": {"eq": True},
 }
 
+DEFAULT_MIN_VRAM_GB = 39
+DEFAULT_MIN_DLP_PER_DOLLAR = 100.0
+DEFAULT_NUM_GPUS = FILTERS["num_gpus"]["eq"]
+DEFAULT_NUM_GPUS_ARG = "__default__"
+UP_HEADERS = (
+    "",
+    "GPU",
+    "VRAM",
+    "BW",
+    "Cores",
+    "RAM",
+    "Down",
+    "Up",
+    "Rel",
+    "CUDA",
+    "DLPerf",
+    "DLP/$",
+    "Total",
+    "Location",
+)
+
 # ── API helpers ──────────────────────────────────────────────────
 
 
@@ -89,6 +111,8 @@ def _parse_sort(sort_str: str) -> list[list[str]]:
 
 def _parse_num_gpus(value: str) -> int | None:
     raw = value.strip().lower()
+    if raw == DEFAULT_NUM_GPUS_ARG:
+        return DEFAULT_NUM_GPUS_ARG
     if raw == "any":
         return None
     try:
@@ -100,21 +124,39 @@ def _parse_num_gpus(value: str) -> int | None:
     return num_gpus
 
 
+def _resolve_up_filters(args: argparse.Namespace) -> tuple[int, float, int | None]:
+    min_vram_gb = args.min_vram_gb
+    if min_vram_gb is None:
+        min_vram_gb = 1 if args.all else DEFAULT_MIN_VRAM_GB
+
+    min_dlp_per_dollar = args.min_dlp_per_dollar
+    if min_dlp_per_dollar is None:
+        min_dlp_per_dollar = 0.0 if args.all else DEFAULT_MIN_DLP_PER_DOLLAR
+
+    num_gpus = args.num_gpus
+    if num_gpus == DEFAULT_NUM_GPUS_ARG:
+        num_gpus = None if args.all else DEFAULT_NUM_GPUS
+
+    return min_vram_gb, min_dlp_per_dollar, num_gpus
+
+
 def _search(
     api_key: str,
     disk: int,
     sort: str,
     gpu: str | None = None,
     num_gpus: int | None = 1,
-    min_vram_gb: int = 39,
+    min_vram_gb: int = DEFAULT_MIN_VRAM_GB,
+    all_offers: bool = False,
 ) -> list[dict]:
     body = {
         "limit": 10000,
-        "type": "on-demand",
         "order": _parse_sort(sort),
         "allocated_storage": disk,
-        **FILTERS,
     }
+    if not all_offers:
+        body["type"] = "on-demand"
+        body.update(FILTERS)
     body["gpu_ram"] = {"gte": min_vram_gb * 1000}
     if num_gpus is None:
         body.pop("num_gpus", None)
@@ -154,18 +196,73 @@ def _ssh_info(inst: dict) -> tuple[str, int] | None:
     return None
 
 
+def _offer_total_dph(offer: dict, disk: int) -> float:
+    gpu_dph = offer.get("dph_base", offer.get("dph_total", 0))
+    disk_dph = offer.get("storage_cost", 0.15) * disk / 730
+    return gpu_dph + disk_dph
+
+
+def _offer_dlp_per_dollar(offer: dict, disk: int) -> float:
+    total = _offer_total_dph(offer, disk)
+    dlp = offer.get("dlperf", 0) or 0
+    return dlp / total if total > 0 else 0
+
+
+def _format_mb_per_sec_from_mbps(value: object) -> str:
+    if value is None:
+        return "?"
+    try:
+        return f"{float(value) / 8:.0f}"
+    except (TypeError, ValueError):
+        return "?"
+
+
+def _format_percent(value: object) -> str:
+    if value is None:
+        return "?"
+    try:
+        return f"{float(value) * 100:.0f}%"
+    except (TypeError, ValueError):
+        return "?"
+
+
+def _format_offer_row(row_label: str, offer: dict, disk: int) -> tuple[str, ...]:
+    total = _offer_total_dph(offer, disk)
+    dlp = offer.get("dlperf", 0) or 0
+    dlp_dollar = _offer_dlp_per_dollar(offer, disk)
+    return (
+        row_label,
+        f"{offer.get('num_gpus', '?')}×{offer.get('gpu_name', '?')}",
+        f"{offer.get('gpu_ram', 0) / 1000:.0f} GB",
+        f"{offer.get('gpu_mem_bw', 0):.0f}",
+        f"{offer.get('cpu_cores', '?')}",
+        f"{offer.get('cpu_ram', 0) / 1000:.0f} GB",
+        _format_mb_per_sec_from_mbps(offer.get("inet_down")),
+        _format_mb_per_sec_from_mbps(offer.get("inet_up")),
+        _format_percent(offer.get("reliability")),
+        f"{offer.get('cuda_max_good', '?')}",
+        f"{dlp:.1f}",
+        f"{dlp_dollar:.1f}",
+        f"${total:.3f}/hr",
+        offer.get("geolocation", "?"),
+    )
+
+
 # ── Table printer ────────────────────────────────────────────────
 
 
 def _print_table(headers: tuple, rows: list[tuple]) -> None:
-    widths = [len(h) for h in headers]
-    for row in rows:
+    display_headers = tuple("?" if header is None else str(header) for header in headers)
+    display_rows = [tuple("?" if val is None else str(val) for val in row) for row in rows]
+
+    widths = [len(h) for h in display_headers]
+    for row in display_rows:
         for i, val in enumerate(row):
             widths[i] = max(widths[i], len(val))
     fmt = "  ".join(f"{{:<{w}}}" for w in widths)
-    print("  " + fmt.format(*headers))
+    print("  " + fmt.format(*display_headers))
     print("  " + "  ".join("─" * w for w in widths))
-    for row in rows:
+    for row in display_rows:
         print("  " + fmt.format(*row))
 
 
@@ -173,53 +270,55 @@ def _print_table(headers: tuple, rows: list[tuple]) -> None:
 
 
 def cmd_up(api_key: str, args: argparse.Namespace) -> None:
+    min_vram_gb, min_dlp_per_dollar, num_gpus = _resolve_up_filters(args)
     if args.disk <= 0:
         sys.exit("Disk size must be a positive integer number of GB.")
-    if args.min_vram_gb <= 0:
+    if min_vram_gb <= 0:
         sys.exit("Minimum VRAM must be a positive integer number of GB.")
-    num_gpus = getattr(args, "num_gpus", FILTERS["num_gpus"]["eq"])
+    if min_dlp_per_dollar < 0:
+        sys.exit("Minimum DLP/$ must be non-negative.")
     if num_gpus is not None and num_gpus <= 0:
         sys.exit("GPU count must be a positive integer.")
 
     gpu_msg = f", gpu: {args.gpu}" if args.gpu else ""
-    cores = FILTERS.get("cpu_cores", {}).get("gte", "?")
-    ram_gb = int(FILTERS.get("cpu_ram", {}).get("gte", 0) / 1000)
-    vram_gb = args.min_vram_gb
-    inet = FILTERS.get("inet_down", {}).get("gte", "?")
     gpu_count_msg = "any GPU count" if num_gpus is None else f"{num_gpus} GPU(s)"
     print(f"Searching for offers (sort: {args.sort}{gpu_msg}) ...")
-    print(f"  Filters: {gpu_count_msg}, ≥{cores} cores, ≥{ram_gb} GB RAM, ≥{vram_gb} GB VRAM, ≥{inet} Mbps")
-    offers = _search(api_key, args.disk, args.sort, gpu=args.gpu, num_gpus=num_gpus, min_vram_gb=args.min_vram_gb)
+    if args.all:
+        print(f"  Filters: {gpu_count_msg}, ≥{min_vram_gb} GB VRAM, requested disk {args.disk} GB, no built-in constraints")
+    else:
+        cores = FILTERS.get("cpu_cores", {}).get("gte", "?")
+        ram_gb = int(FILTERS.get("cpu_ram", {}).get("gte", 0) / 1000)
+        inet = FILTERS.get("inet_down", {}).get("gte", "?")
+        print(f"  Filters: {gpu_count_msg}, ≥{cores} cores, ≥{ram_gb} GB RAM, ≥{min_vram_gb} GB VRAM, ≥{inet} Mbps")
+    offers = _search(
+        api_key,
+        args.disk,
+        args.sort,
+        gpu=args.gpu,
+        num_gpus=num_gpus,
+        min_vram_gb=min_vram_gb,
+        all_offers=args.all,
+    )
     if not offers:
         sys.exit("No matching offers found.")
 
-    print(f"  {len(offers)} offer(s), disk: {args.disk} GB\n")
+    unfiltered_count = len(offers)
+    offers = [o for o in offers if _offer_dlp_per_dollar(o, args.disk) >= min_dlp_per_dollar]
+    if not offers:
+        sys.exit(f"No matching offers found at or above {min_dlp_per_dollar:.1f} DLP/$.")
+
+    filtered_msg = f", ignored {unfiltered_count - len(offers)} below {min_dlp_per_dollar:.1f} DLP/$"
+    print(f"  {len(offers)} offer(s){filtered_msg}, disk: {args.disk} GB\n")
 
     offer_by_row = {}
     row_by_id = {}
     rows = []
     for i, o in enumerate(offers, 1):
         offer_by_row[i] = o
-        gpu_dph = o.get("dph_base", o.get("dph_total", 0))
-        disk_dph = o.get("storage_cost", 0.15) * args.disk / 730
-        total = gpu_dph + disk_dph
-        dlp = o.get("dlperf", 0) or 0
-        dlp_dollar = dlp / total if total > 0 else 0
-        rows.append((
-            f"{i})",
-            f"{o.get('num_gpus', '?')}×{o.get('gpu_name', '?')}",
-            f"{o.get('gpu_ram', 0) / 1000:.0f} GB",
-            f"{o.get('gpu_mem_bw', 0):.0f}",
-            f"{o.get('cpu_cores', '?')}",
-            f"{o.get('cpu_ram', 0) / 1000:.0f} GB",
-            f"{dlp:.1f}",
-            f"{dlp_dollar:.1f}",
-            f"${total:.3f}/hr",
-            o.get("geolocation", "?"),
-        ))
+        rows.append(_format_offer_row(f"{i})", o, args.disk))
         row_by_id[o["id"]] = rows[-1]
 
-    _print_table(("", "GPU", "VRAM", "BW", "Cores", "RAM", "DLPerf", "DLP/$", "Total", "Location"), rows)
+    _print_table(UP_HEADERS, rows)
 
     print(f"\nPick row(s) to provision (e.g. '1' or '1,3,5'):")
     choice = input("> ").strip()
@@ -235,13 +334,11 @@ def cmd_up(api_key: str, args: argparse.Namespace) -> None:
     # Cost summary
     total_cost = 0.0
     for o in selected:
-        gpu_dph = o.get("dph_base", o.get("dph_total", 0))
-        total_cost += gpu_dph + o.get("storage_cost", 0.15) * args.disk / 730
+        total_cost += _offer_total_dph(o, args.disk)
 
-    headers = ("", "GPU", "VRAM", "BW", "Cores", "RAM", "DLPerf", "DLP/$", "Total", "Location")
     sel_rows = [row_by_id[o["id"]] for o in selected if o["id"] in row_by_id]
     print()
-    _print_table(headers, sel_rows)
+    _print_table(UP_HEADERS, sel_rows)
     print(f"\n  {len(selected)} instance(s): ${total_cost:.3f}/hr (${total_cost * 24:.2f}/day)")
 
     if input("  Proceed? [y/N] ").strip().lower() != "y":
@@ -524,6 +621,7 @@ def parse_args() -> argparse.Namespace:
 examples:
   provision.py up                       Search & provision instances
     provision.py up --disk-gb 200         Request a 200 GB root disk
+    provision.py up --all                Show all offers that satisfy the requested disk size
   provision.py up --gpu RTX_5090        Only show RTX 5090 offers
     provision.py up --min-vram-gb 48      Only show offers with at least 48 GB VRAM
         provision.py up --num-gpus 2          Only show 2-GPU offers
@@ -560,11 +658,13 @@ sort keys (comma-separated):
     )
     up.add_argument("--image", default=IMAGE, help=f"Docker image (default: {IMAGE})")
     up.add_argument("--timeout", type=int, default=600, help="Seconds to wait for instances to become ready (default: 600)")
+    up.add_argument("--all", action="store_true", help="Show all offers for the requested disk size by disabling built-in defaults like on-demand-only, CPU/network floors, and verification filters")
     up.add_argument("--sort", default="dlperf_per_dollar",
                     help="Sort keys, comma-separated: price,dlperf,value,dlperf_per_dollar,dolar,vram,bw (default: dlperf_per_dollar)")
     up.add_argument("--gpu", default=None, help="Filter by GPU type, e.g. RTX_5090, RTX_4090")
-    up.add_argument("--min-vram-gb", type=int, default=39, metavar="GB", help="Minimum GPU VRAM in GB (default: 39)")
-    up.add_argument("--num-gpus", type=_parse_num_gpus, default=FILTERS["num_gpus"]["eq"], help="Require this many GPUs per instance, or 'any' to disable the filter (default: 1)")
+    up.add_argument("--min-vram-gb", type=int, default=None, metavar="GB", help="Minimum GPU VRAM in GB (default: 39, or 1 with --all)")
+    up.add_argument("--min-dlp-per-dollar", type=float, default=None, metavar="DLP/$", help="Minimum DL performance per dollar to show (default: 100, or 0 with --all)")
+    up.add_argument("--num-gpus", type=_parse_num_gpus, default=DEFAULT_NUM_GPUS_ARG, help="Require this many GPUs per instance, or 'any' to disable the filter (default: 1, or any with --all)")
 
     sub.add_parser("ls", help="List instances",
                    description="Show all Vast.ai instances with hardware specs and live usage stats.")

@@ -46,6 +46,29 @@ def _encode_stream_in_chunks(
     return torch.cat(mean_chunks, dim=2), torch.cat(logvar_chunks, dim=2)
 
 
+def _decode_stream_in_chunks(
+    model: VideoViTVAE,
+    latents: torch.Tensor,
+    chunk_sizes: tuple[int, ...],
+) -> torch.Tensor:
+    assert sum(chunk_sizes) == latents.shape[2]
+
+    state = model.init_decode_stream_state()
+    logits_chunks: list[torch.Tensor] = []
+    start = 0
+    for index, chunk_size in enumerate(chunk_sizes):
+        end = start + chunk_size
+        logits_chunk, state = model.decode_stream(
+            latents[:, :, start:end],
+            state,
+            final=index == len(chunk_sizes) - 1,
+        )
+        logits_chunks.append(logits_chunk)
+        start = end
+
+    return torch.cat(logits_chunks, dim=2)
+
+
 def test_video_vae_preserves_video_shape() -> None:
     model = VideoVAE(num_colors=8, base_channels=8, latent_channels=4)
     video = torch.randn(1, 8, 4, 224, 224)
@@ -239,25 +262,6 @@ def test_video_vit_vae_latent_grid_size_14_preserves_video_shape() -> None:
     assert output.latents.shape == (1, 4, 4, 14, 14)
 
 
-def test_video_vit_vae_pure_architecture_preserves_video_shape() -> None:
-    model = VideoViTVAE(
-        num_colors=8,
-        base_channels=4,
-        latent_channels=4,
-        architecture="pure",
-        depth=1,
-        num_heads=4,
-    )
-    video = torch.randn(1, 8, 4, 224, 224)
-
-    output = model(video, sample_posterior=False)
-
-    assert output.logits.shape == video.shape
-    assert output.posterior_mean.shape == (1, 4, 4, 7, 7)
-    assert output.posterior_logvar.shape == (1, 4, 4, 7, 7)
-    assert output.latents.shape == (1, 4, 4, 7, 7)
-
-
 def test_video_vit_vae_original_architecture_preserves_video_shape() -> None:
     model = VideoViTVAE(
         num_colors=8,
@@ -277,12 +281,12 @@ def test_video_vit_vae_original_architecture_preserves_video_shape() -> None:
     assert output.latents.shape == (1, 4, 4, 7, 7)
 
 
-def test_video_vit_vae_swin_no_conv_architecture_preserves_video_shape() -> None:
+def test_video_vit_vae_overlap_causal_architecture_preserves_video_shape() -> None:
     model = VideoViTVAE(
         num_colors=8,
         base_channels=4,
         latent_channels=4,
-        architecture="swin-no-conv",
+        architecture="overlap-causal",
         depth=1,
         num_heads=4,
     )
@@ -296,12 +300,33 @@ def test_video_vit_vae_swin_no_conv_architecture_preserves_video_shape() -> None
     assert output.latents.shape == (1, 4, 2, 7, 7)
 
 
-def test_video_vit_vae_swin_architecture_preserves_video_shape() -> None:
+def test_video_vit_vae_overlap_causal_decoder_does_not_see_future_latents() -> None:
     model = VideoViTVAE(
         num_colors=8,
         base_channels=4,
         latent_channels=4,
-        architecture="swin",
+        architecture="overlap-causal",
+        depth=1,
+        num_heads=4,
+        dropout=0.0,
+    )
+    model.eval()
+    latents_a = torch.randn(1, 4, 4, 7, 7)
+    latents_b = latents_a.clone()
+    latents_b[:, :, 2:] = torch.randn_like(latents_b[:, :, 2:])
+
+    logits_a = model.decode(latents_a)
+    logits_b = model.decode(latents_b)
+
+    torch.testing.assert_close(logits_a[:, :, :2], logits_b[:, :, :2], rtol=1e-5, atol=1e-6)
+
+
+def test_video_vit_vae_overlap_causal_stream_architecture_preserves_video_shape() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        architecture="overlap-causal-stream",
         depth=1,
         num_heads=4,
     )
@@ -315,63 +340,103 @@ def test_video_vit_vae_swin_architecture_preserves_video_shape() -> None:
     assert output.latents.shape == (1, 4, 2, 7, 7)
 
 
-def test_video_vit_vae_swin_no_conv_temporal_downsample_preserves_output_shape() -> None:
+def test_video_vit_vae_overlap_causal_stream_has_no_unused_temporal_position_parameter() -> None:
     model = VideoViTVAE(
         num_colors=8,
         base_channels=4,
         latent_channels=4,
-        temporal_downsample=1,
-        architecture="swin-no-conv",
+        architecture="overlap-causal-stream",
         depth=1,
         num_heads=4,
     )
-    video = torch.randn(1, 8, 5, 224, 224)
 
-    output = model(video, sample_posterior=False)
-
-    assert output.logits.shape == video.shape
-    assert output.posterior_mean.shape == (1, 4, 3, 7, 7)
-    assert output.posterior_logvar.shape == (1, 4, 3, 7, 7)
-    assert output.latents.shape == (1, 4, 3, 7, 7)
+    assert "temporal_pos" not in dict(model.named_parameters())
 
 
-def test_video_vit_vae_overlap_architecture_preserves_video_shape() -> None:
+def test_video_vit_vae_overlap_causal_stream_encoder_matches_full_encode() -> None:
     model = VideoViTVAE(
         num_colors=8,
         base_channels=4,
         latent_channels=4,
-        architecture="overlap",
-        depth=1,
+        architecture="overlap-causal-stream",
+        depth=2,
         num_heads=4,
+        dropout=0.0,
+        encoder_attention_window=2,
     )
-    video = torch.randn(1, 8, 2, 224, 224)
+    model.eval()
+    video = torch.randn(1, 8, 4, 224, 224)
 
-    output = model(video, sample_posterior=False)
+    full_mean, full_logvar = model.encode(video)
+    stream_mean, stream_logvar = _encode_stream_in_chunks(model, video, (1, 2, 1))
 
-    assert output.logits.shape == video.shape
-    assert output.posterior_mean.shape == (1, 4, 2, 7, 7)
-    assert output.posterior_logvar.shape == (1, 4, 2, 7, 7)
-    assert output.latents.shape == (1, 4, 2, 7, 7)
+    torch.testing.assert_close(stream_mean, full_mean, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(stream_logvar, full_logvar, rtol=1e-5, atol=1e-6)
 
 
-def test_video_vit_vae_overlap_temporal_downsample_preserves_output_shape() -> None:
+def test_video_vit_vae_overlap_causal_stream_decoder_matches_full_decode() -> None:
     model = VideoViTVAE(
         num_colors=8,
         base_channels=4,
         latent_channels=4,
-        temporal_downsample=1,
-        architecture="overlap",
+        architecture="overlap-causal-stream",
+        depth=2,
+        num_heads=4,
+        dropout=0.0,
+        encoder_attention_window=2,
+        decoder_attention_window=2,
+    )
+    model.eval()
+    latents = torch.randn(1, 4, 4, 7, 7)
+
+    full_logits = model.decode(latents)
+    stream_logits = _decode_stream_in_chunks(model, latents, (1, 2, 1))
+
+    torch.testing.assert_close(stream_logits, full_logits, rtol=1e-5, atol=1e-6)
+
+
+def test_video_vit_vae_encoder_attention_does_not_see_future_frames() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
         depth=1,
         num_heads=4,
+        dropout=0.0,
+        encoder_attention_window=2,
     )
-    video = torch.randn(1, 8, 5, 224, 224)
+    model.eval()
+    video_a = torch.randn(1, 8, 4, 224, 224)
+    video_b = video_a.clone()
+    video_b[:, :, 2:] = torch.randn_like(video_b[:, :, 2:])
 
-    output = model(video, sample_posterior=False)
+    mean_a, logvar_a = model.encode(video_a)
+    mean_b, logvar_b = model.encode(video_b)
 
-    assert output.logits.shape == video.shape
-    assert output.posterior_mean.shape == (1, 4, 3, 7, 7)
-    assert output.posterior_logvar.shape == (1, 4, 3, 7, 7)
-    assert output.latents.shape == (1, 4, 3, 7, 7)
+    torch.testing.assert_close(mean_a[:, :, :2], mean_b[:, :, :2], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(logvar_a[:, :, :2], logvar_b[:, :, :2], rtol=1e-5, atol=1e-6)
+
+
+def test_video_vit_vae_encoder_attention_does_not_see_outside_past_window() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        depth=1,
+        num_heads=4,
+        dropout=0.0,
+        encoder_attention_window=2,
+    )
+    model.eval()
+    video_a = torch.randn(1, 8, 4, 224, 224)
+    video_b = video_a.clone()
+    video_b[:, :, :1] = torch.randn_like(video_b[:, :, :1])
+
+    mean_a, logvar_a = model.encode(video_a)
+    mean_b, logvar_b = model.encode(video_b)
+
+    torch.testing.assert_close(mean_a[:, :, 2:3], mean_b[:, :, 2:3], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(logvar_a[:, :, 2:3], logvar_b[:, :, 2:3], rtol=1e-5, atol=1e-6)
 
 
 def test_video_vit_vae_predictive_reconstruction_pads_dropped_latents(monkeypatch: pytest.MonkeyPatch) -> None:

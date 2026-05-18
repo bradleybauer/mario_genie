@@ -1,4 +1,5 @@
 # Todo / Research Notes
+I bet increasing focal gamma raises the max kl weight i can use while still fitting the dataset with high accuracy
 
 reconstruction max at each latent res as a baseline
 compare all previous runs recon accuracy
@@ -35,7 +36,7 @@ actually use oam for sprites...nah use mesen sprite masks
 sample ranking / over under sampling / do the hard samples coincide with under represented areas?
 dont need to train at 256 clip len, train at 64, could fine tune on longer clip lengths later if need to
 patchify on the latent and actually in the dit model. lets the time condition work on patchify? would let vae work on a larger latent easier reconstruction. interesting. not sure i want to do it this way though. maybe will train 7x7 and 14x14 models in case
-actually use RoPE instead
+actually use RoPE
 
 
 

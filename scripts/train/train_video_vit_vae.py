@@ -22,9 +22,9 @@ def add_model_specific_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--vit-architecture",
         type=str,
-        default="hybrid",
-        choices=["hybrid", "pure", "original", "swin", "swin-no-conv", "overlap"],
-        help="ViT VAE architecture: 'hybrid' uses the ViT encoder plus conv decoder stack; 'pure' uses a ViT decoder plus direct patch-logit refinement; 'original' uses the first direct patchify/unpatchify ViT; 'swin' and 'swin-no-conv' use a hierarchical shifted-window decoder; 'overlap' uses a 56x56 feature grid plus overlapping 8x8 patch decode.",
+        default="overlap-causal",
+        choices=["original", "overlap-causal", "overlap-causal-stream"],
+        help="ViT VAE architecture: 'original' uses the first direct patchify/unpatchify ViT; 'overlap-causal' uses the causal overlapping-patch decoder; 'overlap-causal-stream' uses bounded causal RoPE attention for online encode/decode.",
     )
     parser.add_argument(
         "--vit-hidden-dim",
@@ -41,11 +41,23 @@ def add_model_specific_args(parser: argparse.ArgumentParser) -> None:
         default=512,
         help="Learned temporal position table length; longer clips interpolate it.",
     )
+    parser.add_argument(
+        "--vit-encoder-attention-window",
+        type=int,
+        default=16,
+        help="Number of encoder patch/latent timesteps visible to each timestep, including itself.",
+    )
+    parser.add_argument(
+        "--vit-decoder-attention-window",
+        type=int,
+        default=None,
+        help="Number of decoder latent timesteps visible to each timestep for causal decoder variants. Defaults to --vit-encoder-attention-window.",
+    )
 
 
 def validate_model_specific_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if args.vit_architecture not in {"hybrid", "pure", "original", "swin", "swin-no-conv", "overlap"}:
-        parser.error("--vit-architecture must be 'hybrid', 'pure', 'original', 'swin', 'swin-no-conv', or 'overlap'")
+    if args.vit_architecture not in {"original", "overlap-causal", "overlap-causal-stream"}:
+        parser.error("--vit-architecture must be 'original', 'overlap-causal', or 'overlap-causal-stream'")
     hidden_dim = int(args.vit_hidden_dim or args.base_channels * 8)
     if hidden_dim <= 0:
         parser.error("--vit-hidden-dim must be > 0")
@@ -59,6 +71,10 @@ def validate_model_specific_args(parser: argparse.ArgumentParser, args: argparse
         parser.error("--vit-mlp-ratio must be > 0")
     if args.vit_max_temporal_positions <= 0:
         parser.error("--vit-max-temporal-positions must be > 0")
+    if args.vit_encoder_attention_window <= 0:
+        parser.error("--vit-encoder-attention-window must be > 0")
+    if args.vit_decoder_attention_window is not None and args.vit_decoder_attention_window <= 0:
+        parser.error("--vit-decoder-attention-window must be > 0")
 
 
 def build_model_kwargs(args: argparse.Namespace, *, num_colors: int) -> dict[str, object]:
@@ -74,6 +90,8 @@ def build_model_kwargs(args: argparse.Namespace, *, num_colors: int) -> dict[str
         "num_heads": args.vit_heads,
         "mlp_ratio": args.vit_mlp_ratio,
         "max_temporal_positions": args.vit_max_temporal_positions,
+        "encoder_attention_window": args.vit_encoder_attention_window,
+        "decoder_attention_window": args.vit_decoder_attention_window,
         "architecture": args.vit_architecture,
     }
 
@@ -92,25 +110,20 @@ def build_model_config(
     latent_grid_size = int(args.latent_grid_size)
     original_patch_size = 16 if latent_grid_size == 14 else 32
     patch_size = original_patch_size if args.vit_architecture == "original" else 8
-    decoder_patch_size = 4 if args.vit_architecture.startswith("swin") else 8 if args.vit_architecture == "overlap" else patch_size
-    decoder_stride = 4 if args.vit_architecture == "overlap" else decoder_patch_size
+    causal_overlap_architectures = {"overlap-causal", "overlap-causal-stream"}
+    decoder_patch_size = 8 if args.vit_architecture in causal_overlap_architectures else patch_size
+    decoder_stride = 4 if args.vit_architecture in causal_overlap_architectures else decoder_patch_size
     patch_grid_size = 224 // patch_size
     decoder_grid_size = 224 // decoder_stride
     architecture_name = {
-        "hybrid": "vit_encoder_conv_decoder",
-        "pure": "pure_vit",
         "original": "original_vit",
-        "swin": "hierarchical_swin_vit",
-        "swin-no-conv": "hierarchical_swin_vit_no_full_res_refine",
-        "overlap": "hierarchical_overlap_vit",
+        "overlap-causal": "hierarchical_overlap_vit_causal_decoder",
+        "overlap-causal-stream": "hierarchical_overlap_vit_causal_streaming_rope",
     }[args.vit_architecture]
     decoder_name = {
-        "hybrid": "vit_14x14_upsampler_plus_conv_stack",
-        "pure": "direct_patch_logit_refiner",
         "original": "direct_patch_unpatchify",
-        "swin": "hierarchical_swin_feature_refiner",
-        "swin-no-conv": "hierarchical_swin_direct_4x4_unpatchify",
-        "overlap": "overlapping_8x8_patch_unpatchify",
+        "overlap-causal": "overlapping_8x8_patch_unpatchify_causal_decoder",
+        "overlap-causal-stream": "overlapping_8x8_patch_unpatchify_causal_streaming_rope_decoder",
     }[args.vit_architecture]
     config.update(
         {
@@ -122,22 +135,27 @@ def build_model_config(
             "vit_patch_merge_factor": patch_grid_size // latent_grid_size,
             "vit_decoder": decoder_name,
             "vit_decoder_grid_size": (
-                14 if args.vit_architecture == "hybrid" else decoder_grid_size if args.vit_architecture.startswith("swin") or args.vit_architecture == "overlap" else patch_grid_size
+                decoder_grid_size if args.vit_architecture in causal_overlap_architectures else patch_grid_size
             ),
             "vit_decoder_attention_grid_size": (
-                14 if args.vit_architecture == "hybrid" else decoder_grid_size if args.vit_architecture == "overlap" else patch_grid_size if args.vit_architecture.startswith("swin") else latent_grid_size
+                latent_grid_size if args.vit_architecture == "overlap-causal-stream" else decoder_grid_size if args.vit_architecture in causal_overlap_architectures else latent_grid_size
             ),
-            "vit_decoder_upsample_depth": 1 if args.vit_architecture in {"hybrid", "swin", "swin-no-conv", "overlap"} else 0,
+            "vit_decoder_upsample_depth": 1 if args.vit_architecture in causal_overlap_architectures else 0,
             "vit_decoder_temporal_upsample_stage": (
-                "feature_grid" if args.vit_architecture in {"swin", "swin-no-conv", "overlap"} else "output_head"
+                "feature_grid" if args.vit_architecture in causal_overlap_architectures else "output_head"
             ),
-            "vit_logit_refine_depth": 2 if args.vit_architecture == "pure" else 0,
-            "vit_full_res_refine_depth": 2 if args.vit_architecture == "swin" else 0,
+            "vit_logit_refine_depth": 0,
+            "vit_full_res_refine_depth": 0,
             "vit_hidden_dim": int(args.vit_hidden_dim or args.base_channels * 8),
             "vit_depth": int(args.vit_depth),
             "vit_heads": int(args.vit_heads),
             "vit_mlp_ratio": float(args.vit_mlp_ratio),
             "vit_max_temporal_positions": int(args.vit_max_temporal_positions),
+            "vit_encoder_attention_window": int(args.vit_encoder_attention_window),
+            "vit_decoder_attention_window": int(args.vit_decoder_attention_window or args.vit_encoder_attention_window),
+            "vit_temporal_position_encoding": "rope" if args.vit_architecture == "overlap-causal-stream" else "learned_absolute",
+            "vit_streaming_encoder_context_frames": int(args.vit_depth) * (int(args.vit_encoder_attention_window) - 1) if args.vit_architecture == "overlap-causal-stream" else 0,
+            "vit_streaming_decoder_context_frames": int(args.vit_depth) * (int(args.vit_decoder_attention_window or args.vit_encoder_attention_window) - 1) if args.vit_architecture == "overlap-causal-stream" else 0,
         }
     )
     return config
