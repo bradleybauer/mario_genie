@@ -50,6 +50,27 @@ FPS = 60
 # Mappers supported by nes_py's LaiNES core
 SUPPORTED_MAPPERS = {0, 1, 2, 3}
 
+
+def _patch_nes_py_rom_numpy_ints() -> None:
+    def prg_rom_size(self):
+        return 16 * int(self.header[4])
+
+    def chr_rom_size(self):
+        return 8 * int(self.header[5])
+
+    def prg_ram_size(self):
+        size = int(self.header[8])
+        if size == 0:
+            size = 1
+        return 8 * size
+
+    ROM.prg_rom_size = property(prg_rom_size)
+    ROM.chr_rom_size = property(chr_rom_size)
+    ROM.prg_ram_size = property(prg_ram_size)
+
+
+_patch_nes_py_rom_numpy_ints()
+
 # NES controller bit layout used by nes_py (one byte, 8 bits)
 #   bit 0 = A,  1 = B,  2 = Select, 3 = Start,
 #   bit 4 = Up, 5 = Down, 6 = Left,  7 = Right

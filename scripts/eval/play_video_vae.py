@@ -4,12 +4,12 @@
 Usage examples:
     python scripts/play_video_vae.py --checkpoint checkpoints/run/video_vae_best.pt
     python scripts/play_video_vae.py --checkpoint checkpoints/video_vae_20260410_134808 --rom mario
-    python scripts/play_video_vae.py --checkpoint checkpoints/run/video_vae_latest.pt --view side-by-side
+    python scripts/play_video_vae.py --checkpoint checkpoints/video_vit_vae_20260518_040146 --view side-by-side
 
 The script:
 1) reads NES observations from the emulator,
 2) maps RGB pixels -> palette indices,
-3) encodes + decodes with VideoVAE,
+3) encodes + decodes with VideoVAE or VideoViTVAE,
 4) displays the reconstructed frame in real time.
 """
 from __future__ import annotations
@@ -33,6 +33,7 @@ if project_root_str not in sys.path:
     sys.path.insert(0, project_root_str)
 
 from src.models.video_vae import VideoVAE, resolve_latent_grid_size
+from src.models.video_vit_vae import VideoViTVAE
 from src.data.normalized_dataset import load_palette_info
 from src.data.video_frames import (
     CANONICAL_FRAME_HEIGHT,
@@ -76,10 +77,8 @@ def parse_args() -> argparse.Namespace:
         help="Override checkpoint frame size for live preprocessing.",
     )
 
-    parser.add_argument("--base-channels", type=int, default=None,
-                        help="Override model base channels (defaults to config.json or 64)")
-    parser.add_argument("--latent-channels", type=int, default=None,
-                        help="Override model latent channels (defaults to config.json or 64)")
+    parser.add_argument("--model-type", type=str, default="auto", choices=["auto", "video_vae", "video_vit_vae"],
+                        help="Model family to load. Defaults to auto-detecting from config.json.")
     parser.add_argument("--onehot-dtype", type=str, default=None,
                         choices=["float32", "float16", "bfloat16"],
                         help="Input one-hot dtype (defaults to config.json or float32)")
@@ -203,7 +202,7 @@ def _frames_to_one_hot(
 class LiveAutoencoder:
     def __init__(
         self,
-        model: VideoVAE,
+        model: torch.nn.Module,
         *,
         device: torch.device,
         palette_rgb: np.ndarray,
@@ -267,6 +266,63 @@ class LiveAutoencoder:
         pred_idx = outputs.logits[:, :, -1].argmax(dim=1)[0].detach().cpu().numpy()
         recon_rgb = self.palette_rgb[pred_idx]
         return processed, recon_rgb
+
+
+def _detect_model_type(config: dict, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    model_name = str(config.get("model_name", "")).lower()
+    model_config = dict(config.get("model", {}))
+    training_config = dict(config.get("training", {}))
+    architecture = str(model_config.get("architecture", "")).lower()
+    if (
+        model_name == "video_vit_vae"
+        or "vit" in architecture
+        or "vit_architecture" in model_config
+        or "vit_architecture" in training_config
+    ):
+        return "video_vit_vae"
+    return "video_vae"
+
+
+def _build_model(
+    *,
+    args: argparse.Namespace,
+    config: dict,
+    num_colors: int,
+    base_channels: int,
+    latent_channels: int,
+    temporal_downsample: int,
+    latent_grid_size: int,
+) -> torch.nn.Module:
+    config_model = dict(config.get("model", {}))
+    config_training = dict(config.get("training", {}))
+    model_type = _detect_model_type(config, args.model_type)
+
+    def model_config_value(name: str, default: object) -> object:
+        return config_model.get(name, config_training.get(name, default))
+
+    common_kwargs = {
+        "num_colors": num_colors,
+        "base_channels": base_channels,
+        "latent_channels": latent_channels,
+        "temporal_downsample": temporal_downsample,
+        "latent_grid_size": latent_grid_size,
+        "dropout": float(model_config_value("dropout", config.get("dropout", 0.01))),
+    }
+    if model_type == "video_vit_vae":
+        return VideoViTVAE(
+            **common_kwargs,
+            hidden_dim=model_config_value("vit_hidden_dim", None),
+            depth=int(model_config_value("vit_depth", 6)),
+            num_heads=int(model_config_value("vit_heads", 8)),
+            mlp_ratio=float(model_config_value("vit_mlp_ratio", 4.0)),
+            max_temporal_positions=int(model_config_value("vit_max_temporal_positions", 512)),
+            encoder_attention_window=int(model_config_value("vit_encoder_attention_window", 16)),
+            decoder_attention_window=model_config_value("vit_decoder_attention_window", None),
+            architecture=str(model_config_value("vit_architecture", "overlap-causal")),
+        )
+    return VideoVAE(**common_kwargs)
 
 
 def _make_display_sizes(scale: int, view: str, *, frame_height: int, frame_width: int) -> tuple[int, int, int, int]:
@@ -469,8 +525,8 @@ def main() -> None:
     config_data = dict(config.get("data", {}))
     config_training = dict(config.get("training", {}))
 
-    base_channels = args.base_channels or int(config_model.get("base_channels", config.get("base_channels", 64)))
-    latent_channels = args.latent_channels or int(config_model.get("latent_channels", config.get("latent_channels", 64)))
+    base_channels = int(config_model.get("base_channels", config.get("base_channels", 64)))
+    latent_channels = int(config_model.get("latent_channels", config.get("latent_channels", 64)))
     temporal_downsample = int(config_model.get("temporal_downsample", config.get("temporal_downsample", 0)))
     latent_grid_size = resolve_latent_grid_size(config_model, config)
     frame_height = int(args.frame_size or config_data.get("frame_height", CANONICAL_FRAME_HEIGHT))
@@ -493,7 +549,10 @@ def main() -> None:
 
     onehot_name = _dtype_name(onehot_dtype)
 
-    model = VideoVAE(
+    model_type = _detect_model_type(config, args.model_type)
+    model = _build_model(
+        args=args,
+        config=config,
         num_colors=int(palette_rgb.shape[0]),
         base_channels=base_channels,
         latent_channels=latent_channels,
@@ -531,7 +590,7 @@ def main() -> None:
 
     print(f"Using device: {device}")
     print(
-        f"Model: base_channels={base_channels}, latent_channels={latent_channels}, "
+        f"Model: type={model_type}, base_channels={base_channels}, latent_channels={latent_channels}, "
         f"temporal_downsample={temporal_downsample}, "
         f"frame={frame_height}x{frame_width}, onehot_dtype={onehot_name}"
     )

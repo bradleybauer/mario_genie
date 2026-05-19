@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Convert raw Mesen2 recordings into compact training data.
 
-Reads data/raw/ and produces data/normalized/:
+Reads data/raw/ and produces a normalized dataset directory:
   - Per-recording .npz files with palette-indexed frames, reduced actions,
         reduced RAM columns, frame-aligned audio, and audio metadata.
   - Shared JSON mapping files (palette.json, palette_distribution.json,
       actions.json, ram_addresses.json).
 
 Usage:
-    python scripts/collect/normalize_raw_dataset.py
+    python scripts/collect/normalize_raw_dataset.py [--include-oam]
+    python scripts/collect/normalize_raw_dataset.py --output-dir data/normalized_alt
 """
 
+import argparse
 import hashlib
 import json
 import shutil
@@ -40,7 +42,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.data.smb1_memory_map import SMB1_RAM_LABELS  # noqa: E402
 
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
-OUT_DIR = PROJECT_ROOT / "data" / "normalized"
+DEFAULT_OUT_DIR = PROJECT_ROOT / "data" / "normalized"
 PALETTE_FILE = RAW_DIR / "smb1_palette.pal"
 
 # Suffixes associated with each recording base path
@@ -65,6 +67,26 @@ _PASS2_PAL_REMAP: np.ndarray | None = None
 _PASS2_ACT_REMAP: np.ndarray | None = None
 _PASS2_KEPT_COLS: np.ndarray | None = None
 _PASS2_OUT_DIR: Path | None = None
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for dataset normalization."""
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--include-oam",
+        action="store_true",
+        help="Keep CPU RAM OAM shadow addresses $0200-$02FF in normalized RAM output.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help="Directory where normalized .npz files and mapping JSONs are written.",
+    )
+    return parser.parse_args()
 
 
 def build_progress() -> Progress:
@@ -495,6 +517,8 @@ def filter_empty_recordings(bases: list[Path]) -> list[Path]:
 
 
 def main():
+    args = parse_args()
+    out_dir = args.output_dir.expanduser().resolve()
     palette = load_palette(PALETTE_FILE)
     bases = scan_raw_recordings()
 
@@ -577,21 +601,24 @@ def main():
             act_remap[old] = new
 
         constant_mask = ram_min == ram_max
-        # Exclude Stack ($0100–$01FF) and OAM ($0200–$02FF) — noise / redundant with image
-        stack_oam_mask = np.zeros(ram_min.shape[0], dtype=bool)
-        stack_oam_mask[0x100:0x300] = True
-        kept_cols = np.where(~constant_mask & ~stack_oam_mask)[0]
+        excluded_mask = np.zeros(ram_min.shape[0], dtype=bool)
+        excluded_mask[0x100:0x200] = True
+        excluded_label = "Stack excluded; OAM included"
+        if not args.include_oam:
+            excluded_mask[0x200:0x300] = True
+            excluded_label = "Stack+OAM excluded"
+        kept_cols = np.where(~constant_mask & ~excluded_mask)[0]
 
         CONSOLE.print(f"Palette: {len(used_pal_sorted)} / {len(palette)} colors used")
         CONSOLE.print(f"Actions: {len(used_act_sorted)} unique values")
         CONSOLE.print(
-            f"RAM:     {len(kept_cols)} / {ram_min.shape[0]} non-constant addresses (Stack+OAM excluded)"
+            f"RAM:     {len(kept_cols)} / {ram_min.shape[0]} non-constant addresses ({excluded_label})"
         )
         kept_cols = deduplicate_vary_together(bases, kept_cols)
         CONSOLE.print(f"RAM:     {len(kept_cols)} address(es) kept after vary-together dedup")
 
         # ── Write JSON mapping files ─────────────────────────────────────
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
 
         palette_info = {
             "num_colors": len(used_pal_sorted),
@@ -621,7 +648,7 @@ def main():
             ("actions.json", action_info),
             ("ram_addresses.json", ram_info),
         ]:
-            path = OUT_DIR / name
+            path = out_dir / name
             with path.open("w") as handle:
                 json.dump(obj, handle, indent=2)
             CONSOLE.print(f"Wrote {path}")
@@ -633,18 +660,18 @@ def main():
             description="Pass 2: saving normalized files",
             fn=process_recording_pass2,
             initializer=init_pass2_worker,
-            initargs=(pal_remap, act_remap, kept_cols, str(OUT_DIR)),
+            initargs=(pal_remap, act_remap, kept_cols, str(out_dir)),
         )
 
         total_frames = sum(int(result["frames_shape"][0]) for result in pass2_results)
         CONSOLE.print(f"Done. Wrote {len(pass2_results)} normalized file(s), {total_frames:,} frames total.")
-        CONSOLE.print(f"Output in {OUT_DIR}")
+        CONSOLE.print(f"Output in {out_dir}")
 
         # ── Write dataset index for fast loading ─────────────────────────
         from src.data.dataset_index import build_normalized_index, write_index
 
-        ds_index = build_normalized_index(OUT_DIR)
-        idx_path = write_index(OUT_DIR, ds_index)
+        ds_index = build_normalized_index(out_dir)
+        idx_path = write_index(out_dir, ds_index)
         CONSOLE.print(f"Wrote {idx_path}")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

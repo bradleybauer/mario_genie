@@ -1,4 +1,6 @@
-data
+/data/
+!/src/data/
+!/src/data/**
 checkpoints
 results
 *__pycache__*
@@ -7,3 +9,4 @@ results
 *api_key*
 *.secret
 roms/reskins
+stable_retro/data

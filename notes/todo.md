@@ -1,4 +1,7 @@
 # Todo / Research Notes
+
+need to make action shifting correct during data recording...
+
 I bet increasing focal gamma raises the max kl weight i can use while still fitting the dataset with high accuracy
 
 reconstruction max at each latent res as a baseline
@@ -9,7 +12,7 @@ another big regularized run with predictive recons and other options turned on
 
 
 
-layered compositor VAE: decode background layer, sprite/foreground layer, alpha/depth mask, then composite; add foreground-mask sparsity so small moving objects do not smear into the background representation. maybe gan discriminate the layers? layers should be temporally stable, mutually exclusive, and realistic. layers combine by replacement in a predefined order. instead of predicting a mask just do idx=max(0.666, foreground), background[idx]=foreground[idx]?
+layered compositor VAE: decode background layer, sprite/foreground layer, alpha/depth mask, then composite; add foreground-mask sparsity so small moving objects do not smear into the background representation. maybe gan discriminate the layers? layers should be temporally stable, mutually exclusive, and realistic.
 
 --predictive-reconstruction
 --kl-free-bits 0.02

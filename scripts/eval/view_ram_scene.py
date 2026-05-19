@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a RAM-video VAE over a random normalized scene and show the latest frame.
+"""Run a RAM-video or video VAE over a random normalized scene and show the latest frame.
 
 The script picks one normalized recording, chooses a random valid sliding-window
 offset, runs the RAM->video model on every window from that offset to the end of
@@ -7,6 +7,7 @@ the scene, and displays the final reconstructed frame from the final window.
 
 Usage examples:
     python scripts/eval/view_ram_scene.py checkpoints/ram_video_vae_v2_run/latest.pt
+    python scripts/eval/view_ram_scene.py checkpoints/video_vit_vae_run/latest.pt
     python scripts/eval/view_ram_scene.py checkpoints/ram_video_vae_v2_run --recording "some_scene.npz"
     python scripts/eval/view_ram_scene.py checkpoints/ram_video_vae_v2_run/latest.pt --offset 1000 --output /tmp/latest.png
 """
@@ -33,10 +34,14 @@ from src.data.normalized_dataset import load_palette_tensor
 from src.data.video_frames import resize_palette_frames
 from src.models.ram_video_vae import RAMVideoVAE
 from src.models.ram_video_vae_v2 import RAMVideoVAEv2
+from src.models.video_vae import VideoVAE, resolve_latent_grid_size
+from src.models.video_vit_vae import VideoViTVAE
+from src.training.palette_video_vae_training import frames_to_one_hot
 from src.training.training_utils import load_model_state_dict
 
 
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data" / "normalized"
+VIDEO_INPUT_MODELS = {"video_vae", "video_vit_vae"}
 
 
 def parse_args() -> argparse.Namespace:
@@ -44,7 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "checkpoint",
         type=Path,
-        help="Path to a RAM-video checkpoint (.pt) or a run directory containing latest.pt/best.pt.",
+        help="Path to a RAM-video/video VAE checkpoint or a run directory containing latest.pt/best.pt.",
     )
     parser.add_argument(
         "--config",
@@ -171,11 +176,52 @@ def _choose_recording(data_dir: Path, recording_name: str | None, rng: np.random
     raise FileNotFoundError(f"Recording not found: {recording_name}")
 
 
-def _build_model_from_config(config: dict, *, device: torch.device, num_colors: int):
+def _config_value(model_cfg: dict, training_cfg: dict, name: str, default: object) -> object:
+    return model_cfg.get(name, training_cfg.get(name, default))
+
+
+def _build_video_model_from_config(
+    config: dict,
+    *,
+    device: torch.device,
+    num_colors: int,
+) -> torch.nn.Module:
+    model_name = str(config.get("model_name", ""))
+    training_cfg = dict(config.get("training", {}))
+    model_cfg = dict(config.get("model", {}))
+    common_kwargs = {
+        "num_colors": num_colors,
+        "base_channels": int(_config_value(model_cfg, training_cfg, "base_channels", config.get("base_channels", 64))),
+        "latent_channels": int(_config_value(model_cfg, training_cfg, "latent_channels", config.get("latent_channels", 64))),
+        "temporal_downsample": int(_config_value(model_cfg, training_cfg, "temporal_downsample", config.get("temporal_downsample", 0))),
+        "latent_grid_size": resolve_latent_grid_size(model_cfg, config),
+        "dropout": float(_config_value(model_cfg, training_cfg, "dropout", config.get("dropout", 0.01))),
+    }
+    if model_name == "video_vit_vae":
+        return VideoViTVAE(
+            **common_kwargs,
+            hidden_dim=_config_value(model_cfg, training_cfg, "vit_hidden_dim", None),
+            depth=int(_config_value(model_cfg, training_cfg, "vit_depth", 6)),
+            num_heads=int(_config_value(model_cfg, training_cfg, "vit_heads", 8)),
+            mlp_ratio=float(_config_value(model_cfg, training_cfg, "vit_mlp_ratio", 4.0)),
+            max_temporal_positions=int(_config_value(model_cfg, training_cfg, "vit_max_temporal_positions", 512)),
+            encoder_attention_window=int(_config_value(model_cfg, training_cfg, "vit_encoder_attention_window", 16)),
+            decoder_attention_window=_config_value(model_cfg, training_cfg, "vit_decoder_attention_window", None),
+            architecture=str(_config_value(model_cfg, training_cfg, "vit_architecture", "overlap-causal")),
+        ).to(device).eval()
+    if model_name == "video_vae":
+        return VideoVAE(**common_kwargs).to(device).eval()
+    raise ValueError(f"Unsupported video model_name in config: {model_name!r}")
+
+
+def _build_model_from_config(config: dict, *, device: torch.device, num_colors: int) -> tuple[torch.nn.Module, str]:
     model_name = str(config.get("model_name", ""))
     training_cfg = dict(config.get("training", {}))
     data_cfg = dict(config.get("data", {}))
     model_cfg = dict(config.get("model", {}))
+
+    if model_name in VIDEO_INPUT_MODELS:
+        return _build_video_model_from_config(config, device=device, num_colors=num_colors), "video"
 
     n_bytes = int(data_cfg.get("n_bytes", 1365))
     frame_height = int(data_cfg["frame_height"])
@@ -210,12 +256,13 @@ def _build_model_from_config(config: dict, *, device: torch.device, num_colors: 
     else:
         raise ValueError(f"Unsupported model_name in config: {model_name!r}")
 
-    return model.to(device).eval()
+    return model.to(device).eval(), "ram"
 
 
 def _latest_frame_rgb(
     *,
     model: torch.nn.Module,
+    input_mode: str,
     ram: np.ndarray,
     frames: np.ndarray,
     clip_frames: int,
@@ -228,6 +275,8 @@ def _latest_frame_rgb(
     palette_rgb: np.ndarray,
     on_step: callable | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int, int]:
+    if input_mode not in {"ram", "video"}:
+        raise ValueError(f"Unsupported input_mode: {input_mode!r}")
     max_start = int(frames.shape[0]) - clip_frames
     if max_start < 0:
         raise ValueError(
@@ -251,25 +300,33 @@ def _latest_frame_rgb(
         desc="Running scene",
         unit="step",
     ):
-        ram_window = np.asarray(ram[start_idx:start_idx + clip_frames])
-        ram_batch = torch.from_numpy(ram_window[None, ...]).to(device=device, non_blocking=True).float() / 255.0
-
-        with torch.no_grad():
-            with autocast_context():
-                outputs = model(
-                    ram_batch,
-                    output_video_shape=(clip_frames, frame_height, frame_width),
-                    sample_posterior=sample_posterior,
-                )
-
-        pred_indices = outputs.video_logits[0].argmax(dim=0).detach().cpu().numpy()
-        final_start = int(start_idx)
-        final_pred_frame = palette_rgb[pred_indices[-1]]
-        target_indices = resize_palette_frames(
-            np.asarray(frames[final_start + clip_frames - 1]),
+        frame_window = resize_palette_frames(
+            np.asarray(frames[start_idx:start_idx + clip_frames]),
             target_height=frame_height,
             target_width=frame_width,
         )
+
+        with torch.no_grad():
+            with autocast_context():
+                if input_mode == "ram":
+                    ram_window = np.asarray(ram[start_idx:start_idx + clip_frames])
+                    model_input = torch.from_numpy(ram_window[None, ...]).to(device=device, non_blocking=True).float() / 255.0
+                    outputs = model(
+                        model_input,
+                        output_video_shape=(clip_frames, frame_height, frame_width),
+                        sample_posterior=sample_posterior,
+                    )
+                    logits = outputs.video_logits
+                else:
+                    frame_batch = torch.from_numpy(frame_window[None, ...]).to(device=device, non_blocking=True).long()
+                    model_input = frames_to_one_hot(frame_batch, int(palette_rgb.shape[0]), dtype=torch.float32)
+                    outputs = model(model_input, sample_posterior=sample_posterior)
+                    logits = outputs.logits
+
+        pred_indices = logits[0].argmax(dim=0).detach().cpu().numpy()
+        final_start = int(start_idx)
+        final_pred_frame = palette_rgb[pred_indices[-1]]
+        target_indices = frame_window[-1]
         final_target_frame = palette_rgb[target_indices]
 
         if on_step is not None:
@@ -280,7 +337,7 @@ def _latest_frame_rgb(
                 latest_frame_idx=final_start + clip_frames - 1,
             )
 
-        del outputs, pred_indices, ram_batch
+        del outputs, logits, pred_indices, model_input
 
     if final_pred_frame is None or final_target_frame is None:
         raise RuntimeError("No windows were evaluated")
@@ -349,7 +406,7 @@ def main() -> None:
     palette = load_palette_tensor(data_dir)
     palette_rgb = (palette.clamp(0.0, 1.0).numpy() * 255.0).astype(np.uint8)
 
-    model = _build_model_from_config(config, device=device, num_colors=int(palette.shape[0]))
+    model, input_mode = _build_model_from_config(config, device=device, num_colors=int(palette.shape[0]))
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     if not isinstance(checkpoint, dict) or "model" not in checkpoint:
         raise TypeError(f"Checkpoint format is unsupported: {checkpoint_path}")
@@ -393,6 +450,7 @@ def main() -> None:
 
         target_rgb, recon_rgb, final_start, latest_frame_idx = _latest_frame_rgb(
             model=model,
+            input_mode=input_mode,
             ram=ram,
             frames=frames,
             clip_frames=clip_frames,
@@ -427,6 +485,7 @@ def main() -> None:
         plt.ioff()
 
     print(f"Checkpoint: {checkpoint_path}")
+    print(f"Input mode: {input_mode}")
     print(f"Recording: {recording_path.name}")
     print(f"Scene frames: {scene_frames}")
     print(f"Clip frames: {clip_frames}")

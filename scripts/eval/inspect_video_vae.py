@@ -48,6 +48,7 @@ from src.data.normalized_dataset import load_palette_tensor
 from src.data.video_frames import resize_palette_frames
 from src.models.latent_utils import LatentNormalization, load_json, load_latent_normalization
 from src.models.video_vae import VideoVAE, resolve_latent_grid_size
+from src.models.video_vit_vae import VideoViTVAE
 from src.training.losses import (
     focal_cross_entropy,
     softened_inverse_frequency_weights,
@@ -66,6 +67,11 @@ DEFAULT_ACTIVATION_STAGES = (
     "encoder_block1",
     "encoder_block3",
     "encoder_block5",
+)
+DEFAULT_VIT_ACTIVATION_STAGES = (
+    "patch_embed",
+    "patch_merge",
+    "encoder_out",
 )
 
 def _resolve_device(choice: str) -> torch.device:
@@ -124,23 +130,45 @@ def _load_class_weights(data_dir: str, *, num_classes: int, soften: float) -> to
     return softened_inverse_frequency_weights(counts, soften=soften)
 
 
-def _build_model(config: dict, device: torch.device) -> VideoVAE:
-    tcfg = config["training"]
-    dcfg = config["data"]
-    model = VideoVAE(
-        num_colors=dcfg["num_colors"],
-        base_channels=tcfg["base_channels"],
-        latent_channels=tcfg["latent_channels"],
-        temporal_downsample=tcfg.get("temporal_downsample", 0),
-        latent_grid_size=resolve_latent_grid_size(tcfg),
-        dropout=0.0,
-    )
+def _config_value(model_cfg: dict, training_cfg: dict, name: str, default: object) -> object:
+    return model_cfg.get(name, training_cfg.get(name, default))
+
+
+def _build_model(config: dict, device: torch.device) -> torch.nn.Module:
+    model_name = str(config.get("model_name", "video_vae"))
+    tcfg = dict(config["training"])
+    dcfg = dict(config["data"])
+    mcfg = dict(config.get("model", {}))
+    common_kwargs = {
+        "num_colors": int(dcfg["num_colors"]),
+        "base_channels": int(_config_value(mcfg, tcfg, "base_channels", config.get("base_channels", 64))),
+        "latent_channels": int(_config_value(mcfg, tcfg, "latent_channels", config.get("latent_channels", 64))),
+        "temporal_downsample": int(_config_value(mcfg, tcfg, "temporal_downsample", config.get("temporal_downsample", 0))),
+        "latent_grid_size": resolve_latent_grid_size(mcfg, config),
+        "dropout": float(_config_value(mcfg, tcfg, "dropout", config.get("dropout", 0.0))),
+    }
+    if model_name == "video_vit_vae":
+        model = VideoViTVAE(
+            **common_kwargs,
+            hidden_dim=_config_value(mcfg, tcfg, "vit_hidden_dim", None),
+            depth=int(_config_value(mcfg, tcfg, "vit_depth", 6)),
+            num_heads=int(_config_value(mcfg, tcfg, "vit_heads", 8)),
+            mlp_ratio=float(_config_value(mcfg, tcfg, "vit_mlp_ratio", 4.0)),
+            max_temporal_positions=int(_config_value(mcfg, tcfg, "vit_max_temporal_positions", 512)),
+            encoder_attention_window=int(_config_value(mcfg, tcfg, "vit_encoder_attention_window", 16)),
+            decoder_attention_window=_config_value(mcfg, tcfg, "vit_decoder_attention_window", None),
+            architecture=str(_config_value(mcfg, tcfg, "vit_architecture", "overlap-causal")),
+        )
+    elif model_name in {"video_vae", ""}:
+        model = VideoVAE(**common_kwargs)
+    else:
+        raise ValueError(f"Unsupported model_name in config: {model_name!r}")
     return model.to(device)
 
 
-def _load_checkpoint(model: VideoVAE, ckpt_path: Path, device: torch.device) -> dict:
+def _load_checkpoint(model: torch.nn.Module, ckpt_path: Path, device: torch.device) -> dict:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    load_model_state_dict(model, ckpt["model"], strict=False)
+    load_model_state_dict(model, ckpt["model"])
     model.eval()
     return ckpt
 
@@ -198,8 +226,19 @@ def _group_activation_channels(activation: np.ndarray, target_channels: int) -> 
     return np.stack(grouped, axis=0)
 
 
+def _default_activation_stages(model: torch.nn.Module) -> tuple[str, ...]:
+    if isinstance(model, VideoViTVAE):
+        if model.architecture == "original":
+            candidates = ("patch_embed", "encoder_out", "decoder_out")
+        else:
+            candidates = DEFAULT_VIT_ACTIVATION_STAGES
+    else:
+        candidates = DEFAULT_ACTIVATION_STAGES
+    return tuple(name for name in candidates if name in model._modules)
+
+
 def _forward_video_vae_chunked(
-    model: VideoVAE,
+    model: torch.nn.Module,
     frames: torch.Tensor,
     config: dict,
     device: torch.device,
@@ -455,7 +494,7 @@ class _ClipSampler:
 
 @torch.no_grad()
 def _run_inspection(
-    model: VideoVAE,
+    model: torch.nn.Module,
     sampler: _ClipSampler,
     palette_u8: np.ndarray,
     class_weight: torch.Tensor | None,
@@ -625,7 +664,7 @@ def _run_inspection(
 # ---------------------------------------------------------------------------
 
 def _show_viewer(
-    model: VideoVAE,
+    model: torch.nn.Module,
     sampler: _ClipSampler,
     palette_u8: np.ndarray,
     class_weight: torch.Tensor | None,
@@ -979,11 +1018,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--activation-stages",
         nargs="*",
-        default=list(DEFAULT_ACTIVATION_STAGES),
+        default=None,
         help=(
-            "Top-level VideoVAE module names to visualize as intermediate activations "
-            f"(default: {' '.join(DEFAULT_ACTIVATION_STAGES)})."
+            "Top-level model module names to visualize as intermediate activations. "
+            "Defaults are architecture-specific."
         ),
+    )
+    p.add_argument(
+        "--no-latent-normalization",
+        action="store_true",
+        help="Show raw latent means even if data/latents/latent_stats.json is available.",
     )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"],
                    help="Device (default: auto)")
@@ -1012,10 +1056,12 @@ def main() -> None:
     step = ckpt.get("step", "?")
     print(f"  step={step}  params={sum(p.numel() for p in model.parameters()):,}")
 
-    available_activation_stages = tuple(
-        name for name in model._modules if name.startswith(("encoder_", "decoder_"))
+    available_activation_stages = tuple(model._modules)
+    activation_stages = (
+        _default_activation_stages(model)
+        if args.activation_stages is None
+        else tuple(args.activation_stages)
     )
-    activation_stages = tuple(args.activation_stages)
     invalid_stages = [name for name in activation_stages if name not in available_activation_stages]
     if invalid_stages:
         choices = ", ".join(available_activation_stages)
@@ -1059,7 +1105,11 @@ def main() -> None:
     sampler = _ClipSampler(args.data_dir, clip_frames=clip_frames, frame_size=frame_size)
     print(f"  {len(sampler._valid_files)} files indexed ({len(sampler.npz_files)} total)")
 
-    latent_norm = _load_latent_normalization(PROJECT_ROOT / "data" / "latents")
+    latent_norm = None
+    if args.no_latent_normalization:
+        print("  latent normalization: disabled")
+    else:
+        latent_norm = _load_latent_normalization(PROJECT_ROOT / "data" / "latents")
     if latent_norm is not None:
         print(f"  latent normalization: loaded {latent_norm.stats_path}")
 
