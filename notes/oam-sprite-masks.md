@@ -36,9 +36,17 @@ Mesen also ships a sprite box Lua script at `mesen/UI/Debugger/Utilities/LuaScri
 - Sprite height is 8 or 16 pixels depending on `ppu.control.largeSprites`.
 - Attribute bit `0x20` marks background-priority sprites.
 
-## What Mesen Does Not Expose Directly
+## Raw Sprite Mask Export
 
-Mesen does not appear to expose a ready-made per-pixel sprite mask through Lua or the current data recorder.
+Data Recording now writes a sprite-viewer-derived boolean sidecar at `<recording>.sprite_mask.npy`.
+
+The mask is rendered through Mesen's existing `PpuTools::GetSpriteList` path with a transparent background, then cropped to the sprite viewer's default visible region. For NES recordings this produces shape `(frames, 240, 256)`, where each `true` value is a non-transparent sprite pixel according to the same tile/OAM/flip logic used by the debugger sprite viewer. The implementation is console-general for any emulated system with PPU sprite tools, although the rest of the raw dataset pipeline may still be NES-oriented.
+
+This sidecar is the preferred training signal when present because it is pixel-shaped rather than coarse OAM rectangles.
+
+## What Mesen Did Not Expose Directly Before This Export
+
+Mesen did not previously expose a ready-made per-pixel sprite mask through Lua or the data recorder.
 
 Important distinction:
 

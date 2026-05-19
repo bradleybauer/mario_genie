@@ -1,6 +1,6 @@
 # Todo / Research Notes
 
-need to make action shifting correct during data recording...
+need to make action shifting correct during data recording... basically, a to jump should be paired with the first frame where mario moves up, i believe this is correct since moving left or right definitely should be that way and making the change that fixes jump also fixes the left right pairings to be correct as well.
 
 I bet increasing focal gamma raises the max kl weight i can use while still fitting the dataset with high accuracy
 

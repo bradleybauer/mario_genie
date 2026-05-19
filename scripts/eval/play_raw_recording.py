@@ -9,6 +9,7 @@ Features:
     - RAM value grid and activity heat-map
     - Decoded SMB1 game variables (auto-detected from RAM)
     - OAM sprite position mini-map
+    - PPU sprite-viewer mask, when a .sprite_mask.npy sidecar is present
     - NES controller input display
 
 Controls:
@@ -59,7 +60,7 @@ def _resolve_base(recording_path: Path) -> tuple[Path, Path]:
     """
     name = recording_path.name
     parent = recording_path.parent
-    for suffix in (".ram.npy", ".frames.npy", ".input.npy", ".wram.npy",
+    for suffix in (".sprite_mask.npy", ".ram.npy", ".frames.npy", ".input.npy", ".wram.npy",
                    ".meta.json", ".mss", ".avi"):
         if name.endswith(suffix):
             name = name[:-len(suffix)]
@@ -72,7 +73,7 @@ def _resolve_base(recording_path: Path) -> tuple[Path, Path]:
 def load_npy_recording(base: Path):
     """Load .npy sidecar files.
 
-    Returns (frame_numbers, ram, wram_or_None, inputs).
+    Returns (frame_numbers, ram, wram_or_None, inputs, sprite_mask_or_None).
     """
     frame_numbers = np.load(str(base) + ".frames.npy")
     ram = np.load(str(base) + ".ram.npy")
@@ -81,7 +82,56 @@ def load_npy_recording(base: Path):
     wram_path = Path(str(base) + ".wram.npy")
     wram = np.load(str(wram_path)) if wram_path.exists() else None
 
-    return frame_numbers, ram, wram, inputs
+    sprite_mask_path = Path(str(base) + ".sprite_mask.npy")
+    sprite_mask = np.load(str(sprite_mask_path), mmap_mode="r") if sprite_mask_path.exists() else None
+
+    return frame_numbers, ram, wram, inputs, sprite_mask
+
+
+def render_sprite_mask_minimap(
+    mask: np.ndarray,
+    *,
+    map_w: int = 192,
+    map_h: int = 180,
+) -> pygame.Surface:
+    """Render a compact cyan-on-dark minimap for a boolean sprite mask."""
+    mask_values = np.asarray(mask, dtype=bool)
+    if mask_values.ndim != 2:
+        raise ValueError(f"sprite mask frame must be 2D, got shape {mask_values.shape}")
+
+    rgb = np.zeros((*mask_values.shape, 3), dtype=np.uint8)
+    rgb[:, :] = (12, 14, 20)
+    rgb[mask_values] = (80, 230, 255)
+    surf = pygame.surfarray.make_surface(np.transpose(rgb, (1, 0, 2)))
+    if surf.get_size() != (map_w, map_h):
+        surf = pygame.transform.scale(surf, (map_w, map_h))
+    return surf
+
+
+def render_sprite_mask_overlay(
+    mask: np.ndarray,
+    target_size: tuple[int, int],
+    *,
+    color: tuple[int, int, int] = (80, 230, 255),
+    alpha: int = 150,
+) -> pygame.Surface:
+    """Render a transparent overlay where mask false pixels have alpha 0."""
+    mask_values = np.asarray(mask, dtype=bool)
+    if mask_values.ndim != 2:
+        raise ValueError(f"sprite mask frame must be 2D, got shape {mask_values.shape}")
+
+    overlay = pygame.Surface((mask_values.shape[1], mask_values.shape[0]), pygame.SRCALPHA)
+    rgb_view = pygame.surfarray.pixels3d(overlay)
+    rgb_view[:, :] = color
+    del rgb_view
+
+    alpha_view = pygame.surfarray.pixels_alpha(overlay)
+    alpha_view[:, :] = mask_values.T.astype(np.uint8) * np.uint8(alpha)
+    del alpha_view
+
+    if overlay.get_size() != target_size:
+        overlay = pygame.transform.scale(overlay, target_size)
+    return overlay
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +261,8 @@ def extract_audio_to_wav(avi_path: Path) -> Path | None:
 def run(recording_path: Path, scale: int,
     ram_scale: int, audio_offset: float = 0.0,
     fps_override: int | None = None,
-    input_frame_offset: int = 0):
+    input_frame_offset: int = 0,
+    overlay_mask: bool = False):
     base, avi_path = _resolve_base(recording_path)
     name = base.name
 
@@ -223,11 +274,15 @@ def run(recording_path: Path, scale: int,
 
     # --- Load npy data ---
     print(f"Loading {name} ...")
-    frame_numbers, ram_data, wram_data, input_data = load_npy_recording(base)
+    frame_numbers, ram_data, wram_data, input_data, sprite_mask_data = load_npy_recording(base)
     n_data = len(frame_numbers)
     ram_size = ram_data.shape[1]
     wram_size = wram_data.shape[1] if wram_data is not None else 0
     print(f"  {n_data} frames, {ram_size}B RAM, {wram_size}B WRAM")
+    if sprite_mask_data is not None:
+        print(f"  Sprite mask: {sprite_mask_data.shape}, {sprite_mask_data.dtype}")
+    elif overlay_mask:
+        print("  Sprite mask overlay requested, but no .sprite_mask.npy sidecar was found")
 
     # --- Open AVI ---
     cap = cv2.VideoCapture(str(avi_path))
@@ -240,6 +295,8 @@ def run(recording_path: Path, scale: int,
     fps = fps_override or source_fps
     audio_enabled = fps_override is None
     n_frames = min(n_data, avi_total)
+    if sprite_mask_data is not None:
+        n_frames = min(n_frames, len(sprite_mask_data))
     print(f"  AVI: {avi_total} frames, {vid_w}x{vid_h}, {source_fps} FPS")
     if fps_override is not None:
         print(f"  Playback FPS override: {fps}")
@@ -262,7 +319,10 @@ def run(recording_path: Path, scale: int,
     top_margin = 14
 
     oam_map_w, oam_map_h = 192, 180
-    oam_section_h = 18 + oam_map_h + 6
+    mask_map_w, mask_map_h = 192, 180
+    map_gap = 12
+    map_pair_w = oam_map_w + map_gap + mask_map_w
+    oam_section_h = 18 + max(oam_map_h, mask_map_h) + 6
     ctrl_section_h = 16 + (3 * _BTN_STEP + 22)
     ctrl_block_w = 8 + (_CONTROLLER_WIDTH * 2) + _CONTROLLER_GAP
 
@@ -271,7 +331,7 @@ def run(recording_path: Path, scale: int,
                + 200 + section_gap)
 
     hud_h = 36
-    left_col_w = max(game_w, ctrl_block_w)
+    left_col_w = max(game_w, ctrl_block_w, map_pair_w + 8)
     left_col_h = game_h + oam_section_h + ctrl_section_h
     win_w = left_col_w + panel_w
     win_h = max(left_col_h, panel_h) + hud_h
@@ -431,6 +491,12 @@ def run(recording_path: Path, scale: int,
             if game_surf.get_size() != (game_w, game_h):
                 game_surf = pygame.transform.scale(game_surf, (game_w, game_h))
             screen.blit(game_surf, (0, 0))
+            if overlay_mask and sprite_mask_data is not None:
+                mask_overlay = render_sprite_mask_overlay(
+                    sprite_mask_data[frame_idx],
+                    (game_w, game_h),
+                )
+                screen.blit(mask_overlay, (0, 0))
 
             # Controller input (below video)
             oy = game_h
@@ -448,12 +514,33 @@ def run(recording_path: Path, scale: int,
                 enabled_mask=(1 << 6) | (1 << 7),
             )
 
-            # OAM mini-map (below input)
+            # OAM mini-map and PPU sprite mask (below input)
             screen.blit(
                 font.render("-- OAM SPRITES --", True, (200, 200, 100)),
                 (4, oy))
+            screen.blit(
+                font.render("-- PPU SPRITE MASK --", True, (200, 200, 100)),
+                (4 + oam_map_w + map_gap, oy))
             oy += 18
             screen.blit(render_oam_minimap(ram), (4, oy))
+            mask_x = 4 + oam_map_w + map_gap
+            if sprite_mask_data is not None:
+                mask_surf = render_sprite_mask_minimap(
+                    sprite_mask_data[frame_idx],
+                    map_w=mask_map_w,
+                    map_h=mask_map_h,
+                )
+                screen.blit(mask_surf, (mask_x, oy))
+            else:
+                pygame.draw.rect(screen, (12, 14, 20), (mask_x, oy, mask_map_w, mask_map_h))
+                msg = font.render("no .sprite_mask.npy", True, (90, 90, 95))
+                screen.blit(
+                    msg,
+                    (
+                        mask_x + (mask_map_w - msg.get_width()) // 2,
+                        oy + (mask_map_h - msg.get_height()) // 2,
+                    ),
+                )
 
             # --- Right panel ---
             gx = left_col_w + ram_label_margin
@@ -493,6 +580,8 @@ def run(recording_path: Path, scale: int,
             parts.append(f"{elapsed:.1f}s")
             if paused:
                 parts.append("PAUSED")
+            if overlay_mask and sprite_mask_data is not None:
+                parts.append("MASK OVERLAY")
             info = hud_font.render("  ".join(parts), True, (190, 190, 190))
             screen.blit(info, (8, hud_y + (hud_h - info.get_height()) // 2))
 
@@ -540,6 +629,11 @@ def parse_args() -> argparse.Namespace:
         help="Shift the input overlay by this many frames relative to video "
              "(positive = later recorded input, negative = earlier)",
     )
+    parser.add_argument(
+        "--overlay-mask",
+        action="store_true",
+        help="Composite .sprite_mask.npy over the video; mask value 0 is transparent.",
+    )
     args = parser.parse_args()
     if args.fps is not None and args.fps < 1:
         raise SystemExit("--fps must be at least 1")
@@ -552,7 +646,8 @@ def main():
     run(args.path, scale=args.scale,
         ram_scale=args.ram_scale, audio_offset=args.audio_offset,
         fps_override=args.fps,
-        input_frame_offset=args.input_frame_offset)
+        input_frame_offset=args.input_frame_offset,
+        overlay_mask=args.overlay_mask)
 
 
 if __name__ == "__main__":

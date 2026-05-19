@@ -46,7 +46,15 @@ DEFAULT_OUT_DIR = PROJECT_ROOT / "data" / "normalized"
 PALETTE_FILE = RAW_DIR / "smb1_palette.pal"
 
 # Suffixes associated with each recording base path
-RAW_SUFFIXES = [".frames.npy", ".input.npy", ".ram.npy", ".avi", ".mss", ".wram.npy"]
+RAW_SUFFIXES = [
+    ".frames.npy",
+    ".input.npy",
+    ".ram.npy",
+    ".avi",
+    ".mss",
+    ".wram.npy",
+    ".sprite_mask.npy",
+]
 
 CROP_H = 224
 CROP_W = 224
