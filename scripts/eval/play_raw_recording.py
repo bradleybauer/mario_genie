@@ -42,6 +42,7 @@ if project_root_str not in sys.path:
 
 from src.data.ram_viz import (
     RAM_CELL, RAM_COLS, RAM_ROWS,
+        RAM_SIZE,
     RAMGridRenderer, render_oam_minimap, draw_ram_region_labels,
 )
 from src.data.game_decoders import decode_smb1, draw_decoded_sections
@@ -206,8 +207,56 @@ def draw_controller(
                       cy + _BTN_STEP + _BTN_SIZE // 2,
                       is_enabled(7) and bool(bval & (1 << 7)))
 
-    y = cy + 3 * _BTN_STEP + 6
-    return y
+    return cy + 3 * _BTN_STEP + 6
+
+
+def _input_value(input_frame: np.ndarray | np.generic | int) -> int:
+    values = np.asarray(input_frame, dtype=np.uint8).reshape(-1)
+    result = 0
+    for i, value in enumerate(values[:4]):
+        result |= int(value) << (8 * i)
+    return result
+
+
+def draw_gba_controller(
+    surface: pygame.Surface,
+    font: pygame.font.Font,
+    input_bits: int,
+    x: int, y: int,
+    label: str = "GBA",
+) -> int:
+    """Draw GBA controller state from raw pressed-button bits."""
+    lbl = font.render(label, True, (200, 200, 200))
+    surface.blit(lbl, (x, y))
+    cy = y + 16
+
+    pressed = lambda bit: bool(input_bits & (1 << bit))
+    _draw_rect_btn(surface, font, "L", x + 2, cy, pressed(8), w=28, h=16)
+    _draw_rect_btn(surface, font, "R", x + 145, cy, pressed(9), w=28, h=16)
+
+    dpad_y = cy + 26
+    _draw_rect_btn(surface, font, "U", x + _BTN_STEP, dpad_y, pressed(0))
+    _draw_rect_btn(surface, font, "L", x, dpad_y + _BTN_STEP, pressed(2))
+    _draw_rect_btn(surface, font, "R", x + 2 * _BTN_STEP, dpad_y + _BTN_STEP, pressed(3))
+    _draw_rect_btn(surface, font, "D", x + _BTN_STEP, dpad_y + 2 * _BTN_STEP, pressed(1))
+
+    mid_y = dpad_y + _BTN_STEP + 2
+    _draw_rect_btn(surface, font, "Se", x + 72, mid_y, pressed(5), w=28, h=16)
+    _draw_rect_btn(surface, font, "St", x + 104, mid_y, pressed(4), w=28, h=16)
+
+    _draw_circle_btn(surface, font, "B", x + 148, dpad_y + _BTN_STEP + 8, pressed(6))
+    _draw_circle_btn(surface, font, "A", x + 172, dpad_y + 8, pressed(7))
+    return y + 3 * _BTN_STEP + 26
+
+
+def _ram_grid_slice(ram: np.ndarray) -> np.ndarray:
+    """Return a fixed 2KB view for the NES-style RAM grid."""
+    flat = np.asarray(ram, dtype=np.uint8).reshape(-1)
+    if flat.size >= RAM_SIZE:
+        return flat[:RAM_SIZE]
+    out = np.zeros(RAM_SIZE, dtype=np.uint8)
+    out[:flat.size] = flat
+    return out
 
 
 def smb1_ram_input_byte(ram: np.ndarray) -> int:
@@ -279,6 +328,7 @@ def run(recording_path: Path, scale: int,
     ram_size = ram_data.shape[1]
     wram_size = wram_data.shape[1] if wram_data is not None else 0
     print(f"  {n_data} frames, {ram_size}B RAM, {wram_size}B WRAM")
+    is_gba_recording = input_data.ndim >= 2 and input_data.shape[1] >= 2
     if sprite_mask_data is not None:
         print(f"  Sprite mask: {sprite_mask_data.shape}, {sprite_mask_data.dtype}")
     elif overlay_mask:
@@ -470,7 +520,8 @@ def run(recording_path: Path, scale: int,
                 continue
 
             ram = ram_data[frame_idx]
-            ram_renderer.update(ram)
+            grid_ram = _ram_grid_slice(ram)
+            ram_renderer.update(grid_ram)
 
             # Concatenate RAM+WRAM for the game decoder (stable-retro layout)
             if wram_data is not None:
@@ -479,8 +530,8 @@ def run(recording_path: Path, scale: int,
                 full_ram = ram
 
             input_idx = max(0, min(frame_idx + input_frame_offset, n_frames - 1))
-            inp = input_data[input_idx]
-            ram_inp = smb1_ram_input_byte(ram)
+            inp = _input_value(input_data[input_idx])
+            ram_inp = smb1_ram_input_byte(ram) if ram_size == RAM_SIZE else 0
 
             # --- Draw ---
             screen.fill((10, 10, 15))
@@ -503,16 +554,19 @@ def run(recording_path: Path, scale: int,
             screen.blit(
                 font.render("-- INPUT --", True, (200, 200, 100)),
                 (4, oy))
-            oy = draw_controller(screen, font, int(inp), 4, oy + 16, label="RAW")
-            draw_controller(
-                screen,
-                font,
-                ram_inp,
-                4 + _CONTROLLER_WIDTH + _CONTROLLER_GAP,
-                game_h + 16,
-                label="RAM",
-                enabled_mask=(1 << 6) | (1 << 7),
-            )
+            if is_gba_recording:
+                oy = draw_gba_controller(screen, font, inp, 4, oy + 16, label="RAW GBA")
+            else:
+                oy = draw_controller(screen, font, inp, 4, oy + 16, label="RAW")
+                draw_controller(
+                    screen,
+                    font,
+                    ram_inp,
+                    4 + _CONTROLLER_WIDTH + _CONTROLLER_GAP,
+                    game_h + 16,
+                    label="RAM",
+                    enabled_mask=(1 << 6) | (1 << 7),
+                )
 
             # OAM mini-map and PPU sprite mask (below input)
             screen.blit(
@@ -522,7 +576,7 @@ def run(recording_path: Path, scale: int,
                 font.render("-- PPU SPRITE MASK --", True, (200, 200, 100)),
                 (4 + oam_map_w + map_gap, oy))
             oy += 18
-            screen.blit(render_oam_minimap(ram), (4, oy))
+            screen.blit(render_oam_minimap(grid_ram), (4, oy))
             mask_x = 4 + oam_map_w + map_gap
             if sprite_mask_data is not None:
                 mask_surf = render_sprite_mask_minimap(
@@ -551,9 +605,10 @@ def run(recording_path: Path, scale: int,
                 font.render("RAM VALUES", True, (200, 200, 200)), (gx, cy))
             cy += 16
             screen.blit(
-                ram_renderer.render(ram, activity_mode=False, cell_size=ram_cell),
+                ram_renderer.render(grid_ram, activity_mode=False, cell_size=ram_cell),
                 (gx, cy))
-            draw_ram_region_labels(screen, font, gx, cy, cell_size=ram_cell)
+            if ram_size == RAM_SIZE:
+                draw_ram_region_labels(screen, font, gx, cy, cell_size=ram_cell)
             cy += ram_grid_h + grid_gap
 
             # RAM activity grid
@@ -561,14 +616,16 @@ def run(recording_path: Path, scale: int,
                 font.render("RAM ACTIVITY", True, (200, 200, 200)), (gx, cy))
             cy += 16
             screen.blit(
-                ram_renderer.render(ram, activity_mode=True, cell_size=ram_cell),
+                ram_renderer.render(grid_ram, activity_mode=True, cell_size=ram_cell),
                 (gx, cy))
-            draw_ram_region_labels(screen, font, gx, cy, cell_size=ram_cell)
+            if ram_size == RAM_SIZE:
+                draw_ram_region_labels(screen, font, gx, cy, cell_size=ram_cell)
             cy += ram_grid_h + section_gap
 
             # Decoded game variables
-            sections = decode_smb1(full_ram)
-            draw_decoded_sections(screen, font, sections, game_w + 8, cy)
+            if ram_size == RAM_SIZE:
+                sections = decode_smb1(full_ram)
+                draw_decoded_sections(screen, font, sections, game_w + 8, cy)
 
             # --- HUD bar ---
             hud_y = win_h - hud_h
