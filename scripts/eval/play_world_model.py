@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Play NES through the DiT world model, seeded from the latent dataset.
+"""Play NES through the DiT/unified-DiT world model, seeded from the latent dataset.
 
 A random episode (or a specific one) is loaded from the latent dataset.
 The first ``context_latents`` frames are used as context, then the world model
@@ -41,6 +41,7 @@ from src.models.latent_utils import (
     load_video_vae,
 )
 from src.models.video_latent_dit_diffusers import VideoLatentDiTDiffusers
+from src.models.video_latent_dit_unified import VideoLatentDiTUnified
 from src.models.video_vae import VideoVAE
 from src.path_utils import resolve_workspace_path
 from src.data.video_frames import CANONICAL_FRAME_HEIGHT, CANONICAL_FRAME_WIDTH
@@ -70,6 +71,8 @@ DEFAULT_ODE_STEPS = 8
 DEFAULT_ODE_SAMPLER = "heun"
 DEFAULT_RECORD_FPS = 20
 GENERATIVE_FPS = 60
+DEFAULT_DECODE_STREAM_CHUNK_LATENTS = 16
+VideoLatentDiTModel = VideoLatentDiTDiffusers | VideoLatentDiTUnified
 
 
 # ---------------------------------------------------------------------------
@@ -159,9 +162,20 @@ def parse_args() -> argparse.Namespace:
                             f"GIF playback FPS in generative time (default: {DEFAULT_RECORD_FPS}). "
                             "Recording is based on 60 generated frames/sec, not wall-clock runtime."
                         ))
+    parser.add_argument(
+        "--decode-stream-chunk-latents",
+        type=int,
+        default=DEFAULT_DECODE_STREAM_CHUNK_LATENTS,
+        help=(
+            "Latent chunk size used to prime streaming VAE decoder state from "
+            f"the seed context (default: {DEFAULT_DECODE_STREAM_CHUNK_LATENTS})."
+        ),
+    )
     args = parser.parse_args()
     if args.action_cfg_scale < 0.0:
         parser.error("--action-cfg-scale must be >= 0")
+    if args.decode_stream_chunk_latents < 1:
+        parser.error("--decode-stream-chunk-latents must be >= 1")
     return args
 
 
@@ -204,15 +218,65 @@ def _resolve_dit_checkpoint(checkpoint: str, *, prefer_best: bool = False) -> Pa
 # Model loading
 # ---------------------------------------------------------------------------
 
-def load_dit_model(checkpoint_path: Path, *, device: torch.device) -> tuple[VideoLatentDiTDiffusers, dict]:
+def _is_unified_dit_config(model_config: dict) -> bool:
+    return "num_layers" in model_config and "num_encoder_layers" not in model_config
+
+
+def _infer_action_frame_count(model_config: dict, model_state: dict) -> int:
+    if "action_frame_count" in model_config:
+        return int(model_config["action_frame_count"])
+    action_dim = int(model_config.get("action_dim", 32))
+    action_to_model = model_state.get("action_to_model.weight")
+    if isinstance(action_to_model, torch.Tensor) and action_to_model.ndim == 2:
+        input_dim = int(action_to_model.shape[1])
+        if input_dim > 0 and input_dim % action_dim == 0:
+            return max(1, input_dim // action_dim)
+    return 1
+
+
+def _load_dit_state(model: VideoLatentDiTModel, model_state: dict) -> None:
+    incompatible = model.load_state_dict(model_state, strict=False)
+    allowed_missing = {"action_frame_pos"}
+    missing = set(incompatible.missing_keys) - allowed_missing
+    unexpected = set(incompatible.unexpected_keys)
+    if missing or unexpected:
+        raise RuntimeError(
+            "DiT checkpoint state did not match model: "
+            f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+        )
+
+
+def load_dit_model(checkpoint_path: Path, *, device: torch.device) -> tuple[VideoLatentDiTModel, dict, str]:
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    model_config = checkpoint["model_config"]
-    model = VideoLatentDiTDiffusers(**model_config)
-    model.load_state_dict(checkpoint["model"])
+    model_config = dict(checkpoint["model_config"])
+    model_state = checkpoint["model"]
+    model_config["action_frame_count"] = _infer_action_frame_count(model_config, model_state)
+    if _is_unified_dit_config(model_config):
+        model = VideoLatentDiTUnified(**model_config)
+        architecture = "unified"
+    else:
+        model = VideoLatentDiTDiffusers(**model_config)
+        architecture = "encoder-decoder"
+    _load_dit_state(model, model_state)
     model.to(device).eval()
     for p in model.parameters():
         p.requires_grad_(False)
-    return model, model_config
+    return model, model_config, architecture
+
+
+def _format_dit_summary(model: VideoLatentDiTModel, model_config: dict, architecture: str) -> str:
+    if architecture == "unified":
+        layer_desc = f"layers={model_config['num_layers']}"
+    else:
+        layer_desc = (
+            f"layers={model_config['num_encoder_layers']}+"
+            f"{model_config['num_decoder_layers']}"
+        )
+    params = sum(p.numel() for p in model.parameters())
+    return (
+        f"  architecture={architecture}, d_model={model_config['d_model']}, "
+        f"{layer_desc}, params={params:,}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -223,16 +287,48 @@ def discover_episodes(data_dir: Path) -> list[Path]:
     return sorted(data_dir.glob("*.npz"))
 
 
+def _episode_latent_count(path: Path) -> int:
+    with np.load(path) as data:
+        return int(data["latents"].shape[1])
+
+
+def _select_seed_episode(
+    episodes: list[Path],
+    *,
+    requested_episode: int | None,
+    required_latents: int,
+) -> Path:
+    if requested_episode is not None:
+        if requested_episode < 0 or requested_episode >= len(episodes):
+            raise SystemExit(f"--episode {requested_episode} out of range (0-{len(episodes)-1})")
+        episode_path = episodes[requested_episode]
+        latent_count = _episode_latent_count(episode_path)
+        if latent_count < required_latents:
+            raise SystemExit(
+                f"Episode {episode_path.name} has only {latent_count} latents; "
+                f"need a full real context window of {required_latents}."
+            )
+        return episode_path
+
+    eligible = [path for path in episodes if _episode_latent_count(path) >= required_latents]
+    if not eligible:
+        raise SystemExit(
+            f"No episodes in the latent dataset contain the required full real "
+            f"context window of {required_latents} latents."
+        )
+    return random.choice(eligible)
+
+
 def load_seed_from_episode(
     path: Path,
     *,
     seed_latents: int,
     start: int,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, str]:
+) -> tuple[torch.Tensor, torch.Tensor, str, int, int]:
     """Load a chunk of pre-encoded latents and actions from a .npz episode.
 
-    Returns (latents, actions, episode_name) where:
+        Returns (latents, actions, episode_name, start, end) where:
       latents: (1, C, seed_latents, H, W) float32
             actions: (seed_latents, action_frame_count) int64
     """
@@ -250,7 +346,7 @@ def load_seed_from_episode(
     latents = torch.from_numpy(all_latents[:, start:end].astype(np.float32)).unsqueeze(0).to(device)
     actions = torch.from_numpy(all_actions[start:end].astype(np.int64)).to(device)
     name = path.stem
-    return latents, actions, name
+    return latents, actions, name, start, end
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +359,7 @@ class WorldModelPlayer:
     def __init__(
         self,
         *,
-        dit_model: VideoLatentDiTDiffusers,
+        dit_model: VideoLatentDiTModel,
         vae: VideoVAE,
         palette_rgb: np.ndarray,
         latent_normalization: LatentNormalization | None,
@@ -276,6 +372,7 @@ class WorldModelPlayer:
         action_cfg_scale: float,
         device: torch.device,
         autocast_dtype: torch.dtype,
+        decode_stream_chunk_latents: int = DEFAULT_DECODE_STREAM_CHUNK_LATENTS,
     ) -> None:
         self.dit = dit_model
         self.vae = vae
@@ -290,6 +387,12 @@ class WorldModelPlayer:
         self.action_cfg_scale = float(action_cfg_scale)
         self.device = device
         self.autocast_dtype = autocast_dtype
+        self.decode_stream_chunk_latents = max(1, int(decode_stream_chunk_latents))
+        self.use_streaming_decoder = (
+            getattr(vae, "architecture", None) == "overlap-causal-stream"
+            and hasattr(vae, "init_decode_stream_state")
+            and hasattr(vae, "decode_stream")
+        )
 
         # Reverse map: NES byte -> action index
         self._byte_to_action_idx: dict[int, int] = {v: i for i, v in enumerate(action_values)}
@@ -301,6 +404,8 @@ class WorldModelPlayer:
         self.action_frame_count = 0
         # Decoded generated frames for the most recent predicted latent.
         self._decoded_future_frames: list[np.ndarray] = []
+        self._decode_stream_state: dict[str, object] | None = None
+        self._current_seed_frame: np.ndarray | None = None
         # Step counter
         self.dream_steps = 0
         # Generated frame counter (can be > latent steps when temporal stride > 1).
@@ -316,10 +421,16 @@ class WorldModelPlayer:
         if T > self.context_latents:
             latents = latents[:, :, -self.context_latents:]
             actions = actions[-self.context_latents:]
+        elif T < self.context_latents:
+            raise ValueError(
+                f"Expected a full real context window of {self.context_latents} latents, got {T}"
+            )
         self._latent_history = latents
         self.action_frame_count = int(actions.shape[1])
         self._action_history = actions.cpu().tolist()
         self._decoded_future_frames = []
+        self._decode_stream_state = None
+        self._current_seed_frame = self._decode_seed_frame(latents)
         self.dream_steps = 0
         self.generated_frames = 0
 
@@ -332,17 +443,50 @@ class WorldModelPlayer:
 
     def decode_current_frame(self) -> np.ndarray:
         """Decode the last latent in history to an RGB frame for display."""
+        if self._current_seed_frame is not None:
+            return self._current_seed_frame
         last = self._latent_history[:, :, -1:]  # (1, C, 1, H', W')
         decoded = self._decode_latent_to_rgb(last)
         return decoded[-1]
+
+    def _logits_to_rgb(self, logits: torch.Tensor) -> list[np.ndarray]:
+        frame_indices = logits[0].argmax(dim=0).cpu().numpy()  # (T_out, H, W)
+        return [self.palette_rgb[frame_indices[t]] for t in range(frame_indices.shape[0])]
 
     def _decode_latent_to_rgb(self, latents: torch.Tensor) -> list[np.ndarray]:
         """Decode latent tensor (1, C, T, H', W') into a list of RGB frames."""
         denormed = self.latent_norm.denormalize(latents) if self.latent_norm is not None else latents
         with torch.inference_mode(), torch.autocast(device_type=self.device.type, dtype=self.autocast_dtype):
             logits = self.vae.decode(denormed)
-        frame_indices = logits[0].argmax(dim=0).cpu().numpy()  # (T_out, H, W)
-        return [self.palette_rgb[frame_indices[t]] for t in range(frame_indices.shape[0])]
+        return self._logits_to_rgb(logits)
+
+    def _decode_latent_stream_to_rgb(self, latents: torch.Tensor) -> list[np.ndarray]:
+        """Decode latent tensor through the VAE's persistent streaming decoder."""
+        if self._decode_stream_state is None:
+            self._decode_stream_state = self.vae.init_decode_stream_state()
+        denormed = self.latent_norm.denormalize(latents) if self.latent_norm is not None else latents
+        with torch.inference_mode(), torch.autocast(device_type=self.device.type, dtype=self.autocast_dtype):
+            logits, self._decode_stream_state = self.vae.decode_stream(
+                denormed,
+                self._decode_stream_state,
+                final=False,
+            )
+        return self._logits_to_rgb(logits)
+
+    def _decode_seed_frame(self, latents: torch.Tensor) -> np.ndarray:
+        """Prime decoder state from seed latents and return the visible seed frame."""
+        if not self.use_streaming_decoder:
+            decoded = self._decode_latent_to_rgb(latents[:, :, -1:])
+            return decoded[-1]
+
+        self._decode_stream_state = self.vae.init_decode_stream_state()
+        decoded: list[np.ndarray] = []
+        for start in range(0, latents.shape[2], self.decode_stream_chunk_latents):
+            chunk = latents[:, :, start:start + self.decode_stream_chunk_latents]
+            decoded = self._decode_latent_stream_to_rgb(chunk)
+        if not decoded:
+            raise RuntimeError("Streaming VAE decode returned zero seed frames")
+        return decoded[-1]
 
     def _decode_new_latent_frames(self, pred: torch.Tensor) -> list[np.ndarray]:
         """Decode a newly predicted latent with temporal context from history.
@@ -352,6 +496,9 @@ class WorldModelPlayer:
         correspond to the new latent (the last ``latent_frame_stride`` frames).
         """
         stride = self.latent_frame_stride
+        if self.use_streaming_decoder:
+            return self._decode_latent_stream_to_rgb(pred)
+
         if stride <= 1:
             # No temporal upsampling — decode the single latent directly.
             return self._decode_latent_to_rgb(pred)
@@ -369,12 +516,15 @@ class WorldModelPlayer:
     def step(self, action_idx: int) -> np.ndarray:
         """Predict (when needed) and return the next generated RGB frame."""
         if not self._decoded_future_frames:
-            # The player is pressing the action aligned with the next latent
-            # to be predicted, so overwrite the current future slot directly
-            # before denoising.
+            # The current controller state is the action aligned with the
+            # next latent to be predicted, so pass history actions plus this
+            # one future action just like the training rollout code does.
             action_group = [int(action_idx)] * self.action_frame_count
-            self._action_history[-1] = action_group
-            actions_t = torch.tensor([self._action_history], dtype=torch.long, device=self.device)
+            actions_t = torch.tensor(
+                [self._action_history + [action_group]],
+                dtype=torch.long,
+                device=self.device,
+            )
 
             pred = denoise_future_segment(
                 self.dit,
@@ -391,10 +541,7 @@ class WorldModelPlayer:
             # so _decode_new_latent_frames can access the previous latent).
             self._latent_history = torch.cat([self._latent_history[:, :, 1:], pred], dim=2)
             self._action_history.pop(0)
-            # Append a placeholder for the predicted latent's action slot.
-            # It will be overwritten with the player's real input on the
-            # next call to step().
-            self._action_history.append([self.default_action_index] * self.action_frame_count)
+            self._action_history.append(action_group)
             self.dream_steps += 1
 
             decoded_frames = self._decode_new_latent_frames(pred)
@@ -599,18 +746,25 @@ def main() -> None:
     # ------------------------------------------------------------------
     dit_ckpt_path = _resolve_dit_checkpoint(args.dit_checkpoint, prefer_best=args.best)
     print(f"Loading DiT from {dit_ckpt_path}")
-    dit_model, model_config = load_dit_model(dit_ckpt_path, device=device)
-    print(f"  d_model={model_config['d_model']}, "
-          f"layers={model_config['num_encoder_layers']}+{model_config['num_decoder_layers']}, "
-          f"params={sum(p.numel() for p in dit_model.parameters()):,}")
+    dit_model, model_config, dit_architecture = load_dit_model(dit_ckpt_path, device=device)
+    print(_format_dit_summary(dit_model, model_config, dit_architecture))
 
     action_values = model_config.get("action_values", list(range(model_config["num_actions"])))
     default_action_index = int({v: i for i, v in enumerate(action_values)}.get(0, 0))
 
     context_latents = args.context_latents
+    max_model_latents = int(model_config.get("max_latents", 256))
     if context_latents is None:
-        context_latents = model_config.get("max_latents", 256) - 1
-    print(f"  context_latents={context_latents}")
+        context_latents = max_model_latents - 1
+    context_latents = int(context_latents)
+    if context_latents < 1:
+        raise SystemExit("--context-latents must be at least 1")
+    if context_latents + 1 > max_model_latents:
+        raise SystemExit(
+            f"--context-latents {context_latents} leaves no future slot in the model window; "
+            f"max allowed is {max_model_latents - 1} for max_latents={max_model_latents}."
+        )
+    print(f"  context_latents={context_latents} (full real window, model max_latents={max_model_latents})")
 
     # ------------------------------------------------------------------
     # Latent normalization
@@ -687,21 +841,23 @@ def main() -> None:
     if not episodes:
         raise SystemExit(f"No .npz files found in {data_dir}")
 
-    if args.episode is not None:
-        if args.episode < 0 or args.episode >= len(episodes):
-            raise SystemExit(f"--episode {args.episode} out of range (0-{len(episodes)-1})")
-        episode_path = episodes[args.episode]
-    else:
-        episode_path = random.choice(episodes)
+    episode_path = _select_seed_episode(
+        episodes,
+        requested_episode=args.episode,
+        required_latents=context_latents,
+    )
 
     print(f"Seeding from: {episode_path.name} (start={args.start}, latents={context_latents})")
-    seed_latents_t, seed_actions_t, episode_name = load_seed_from_episode(
+    seed_latents_t, seed_actions_t, episode_name, seed_start, seed_end = load_seed_from_episode(
         episode_path,
         seed_latents=context_latents,
         start=args.start,
         device=device,
     )
-    print(f"  Loaded {seed_latents_t.shape[2]} latents, shape {tuple(seed_latents_t.shape)}")
+    print(
+        f"  Loaded full real context window [{seed_start}:{seed_end}) "
+        f"({seed_latents_t.shape[2]} latents), shape {tuple(seed_latents_t.shape)}"
+    )
 
     # ------------------------------------------------------------------
     # Create player and seed it
@@ -720,6 +876,7 @@ def main() -> None:
         action_cfg_scale=args.action_cfg_scale,
         device=device,
         autocast_dtype=autocast_dtype,
+        decode_stream_chunk_latents=args.decode_stream_chunk_latents,
     )
     player.seed(seed_latents_t, seed_actions_t)
 
@@ -731,6 +888,8 @@ def main() -> None:
         f"ODE steps: {args.ode_steps}, sampler: {args.ode_sampler}, "
         f"context: {context_latents}, action_cfg_scale: {args.action_cfg_scale}"
     )
+    decoder_mode = "streaming" if player.use_streaming_decoder else "regular"
+    print(f"VAE decoder: {decoder_mode}")
     print("Controls: Arrows/WASD=D-Pad  X/O=A  Z/P=B  Enter/Space=Start  RShift=Select  Esc/Q=Quit")
     if record_gif_path is not None:
         print(

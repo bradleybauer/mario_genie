@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from src.models.video_vae import VideoVAE, resolve_latent_grid_size
+from src.models.video_vit_vae import VideoViTVAE
 from src.path_utils import resolve_workspace_path
 
 
@@ -146,37 +147,95 @@ def load_latent_stats_path(
 # VAE loading
 # ---------------------------------------------------------------------------
 
+def config_value(
+    model_cfg: dict[str, Any],
+    training_cfg: dict[str, Any],
+    legacy_cfg: dict[str, Any],
+    name: str,
+    default: object,
+) -> object:
+    return model_cfg.get(name, training_cfg.get(name, legacy_cfg.get(name, default)))
+
+
+def normalize_checkpoint_state_dict(state: object) -> dict[str, Any]:
+    state_dict = state["model"] if isinstance(state, dict) and "model" in state else state
+    if not isinstance(state_dict, dict):
+        raise TypeError(f"Expected checkpoint state_dict to be a dict, got {type(state_dict).__name__}")
+    if any(str(key).startswith("_orig_mod.") for key in state_dict):
+        return {str(key).removeprefix("_orig_mod."): value for key, value in state_dict.items()}
+    return state_dict
+
+
+def detect_video_vae_model_type(cfg: dict[str, Any], state_dict: dict[str, Any]) -> str:
+    model_name = str(cfg.get("model_name", "")).lower()
+    model_cfg = dict(cfg.get("model", {}))
+    training_cfg = dict(cfg.get("training", {}))
+    architecture = str(model_cfg.get("architecture", "")).lower()
+    if (
+        model_name == "video_vit_vae"
+        or "vit" in architecture
+        or "vit_architecture" in model_cfg
+        or "vit_architecture" in training_cfg
+        or any(str(key).startswith(("patch_embed.", "patch_merge.", "spatial_pos")) for key in state_dict)
+    ):
+        return "video_vit_vae"
+    return "video_vae"
+
+
 def load_video_vae(
     *, checkpoint_path: Path, config_path: Path, num_colors: int | None, device: torch.device,
-) -> tuple[VideoVAE, dict]:
+) -> tuple[torch.nn.Module, dict]:
     cfg = load_json(config_path)
     model_cfg = dict(cfg.get("model", {}))
+    training_cfg = dict(cfg.get("training", {}))
     data_cfg = dict(cfg.get("data", {}))
-    base_channels = int(model_cfg.get("base_channels", cfg.get("base_channels", 64)))
-    latent_channels = int(model_cfg.get("latent_channels", cfg.get("latent_channels", 64)))
-    temporal_downsample = int(model_cfg.get("temporal_downsample", cfg.get("temporal_downsample", 0)))
-    dropout = float(model_cfg.get("dropout", cfg.get("dropout", 0.0)))
+    base_channels = int(config_value(model_cfg, training_cfg, cfg, "base_channels", 64))
+    latent_channels = int(config_value(model_cfg, training_cfg, cfg, "latent_channels", 64))
+    temporal_downsample = int(config_value(model_cfg, training_cfg, cfg, "temporal_downsample", 0))
+    dropout = float(config_value(model_cfg, training_cfg, cfg, "dropout", 0.0))
     vae_num_colors = int(data_cfg.get("num_colors", cfg.get("num_colors", num_colors or 0)))
     if vae_num_colors <= 0:
         raise ValueError("Cannot determine VAE num_colors.")
-    vae = VideoVAE(
-        num_colors=vae_num_colors,
-        base_channels=base_channels,
-        latent_channels=latent_channels,
-        temporal_downsample=temporal_downsample,
-        dropout=dropout,
-        latent_grid_size=resolve_latent_grid_size(model_cfg, cfg),
-    )
     state = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    vae.load_state_dict(state["model"] if isinstance(state, dict) and "model" in state else state)
+    state_dict = normalize_checkpoint_state_dict(state)
+    model_type = detect_video_vae_model_type(cfg, state_dict)
+    common_kwargs = {
+        "num_colors": vae_num_colors,
+        "base_channels": base_channels,
+        "latent_channels": latent_channels,
+        "temporal_downsample": temporal_downsample,
+        "dropout": dropout,
+        "latent_grid_size": resolve_latent_grid_size(model_cfg, cfg),
+    }
+    if model_type == "video_vit_vae":
+        vae = VideoViTVAE(
+            **common_kwargs,
+            hidden_dim=config_value(model_cfg, training_cfg, cfg, "vit_hidden_dim", None),
+            depth=int(config_value(model_cfg, training_cfg, cfg, "vit_depth", 6)),
+            num_heads=int(config_value(model_cfg, training_cfg, cfg, "vit_heads", 8)),
+            mlp_ratio=float(config_value(model_cfg, training_cfg, cfg, "vit_mlp_ratio", 4.0)),
+            max_temporal_positions=int(config_value(model_cfg, training_cfg, cfg, "vit_max_temporal_positions", 512)),
+            encoder_attention_window=int(config_value(model_cfg, training_cfg, cfg, "vit_encoder_attention_window", 16)),
+            decoder_attention_window=config_value(model_cfg, training_cfg, cfg, "vit_decoder_attention_window", None),
+            architecture=str(config_value(model_cfg, training_cfg, cfg, "vit_architecture", "overlap-causal")),
+        )
+    else:
+        vae = VideoVAE(**common_kwargs)
+    vae.load_state_dict(state_dict)
     vae.to(device).eval()
     for p in vae.parameters():
         p.requires_grad_(False)
-    return vae, {
+    summary = {
+        "model_name": model_type,
+        "base_channels": base_channels,
         "latent_channels": latent_channels,
         "num_colors": vae_num_colors,
         "temporal_downsample": temporal_downsample,
+        "latent_grid_size": int(common_kwargs["latent_grid_size"]),
     }
+    if model_type == "video_vit_vae":
+        summary["vit_architecture"] = str(config_value(model_cfg, training_cfg, cfg, "vit_architecture", "overlap-causal"))
+    return vae, summary
 
 
 # ---------------------------------------------------------------------------
@@ -252,7 +311,9 @@ def denoise_future_segment(
     Parameters
     ----------
     model:
-        A raw (unwrapped) VideoLatentDiTDiffusers model.
+        A raw (unwrapped) video-latent DiT model. Encoder-decoder models
+        use their cached history encoding; unified models reprocess history at
+        each ODE step through their forward pass.
     autocast_ctx:
         A callable returning a context manager for mixed-precision autocast.
         E.g. ``accelerator.autocast`` or
@@ -264,6 +325,42 @@ def denoise_future_segment(
         batch, channels, future_latents, height, width,
         device=history_latents.device, dtype=history_latents.dtype,
     )
+
+    if not (hasattr(model, "encode_history") and hasattr(model, "decode_future")):
+        if future_latents != 1:
+            raise ValueError(
+                f"Unified DiT denoising expects exactly one future latent, got {future_latents}"
+            )
+
+        def velocity_fn(current_future: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            model_input = torch.cat((history_latents, current_future), dim=2)
+            with autocast_ctx():
+                velocity_cond = model(
+                    model_input,
+                    actions,
+                    t,
+                    ctx,
+                    action_cond_scale=1.0,
+                )
+                if math.isclose(float(action_cfg_scale), 1.0):
+                    return velocity_cond
+                velocity_uncond = model(
+                    model_input,
+                    actions,
+                    t,
+                    ctx,
+                    action_cond_scale=0.0,
+                )
+                return velocity_uncond + float(action_cfg_scale) * (
+                    velocity_cond - velocity_uncond
+                )
+
+        return integrate_flow_ode(
+            future,
+            ode_steps=ode_steps,
+            velocity_fn=velocity_fn,
+            sampler=ode_sampler,
+        )
 
     with autocast_ctx():
         encoded_cond = model.encode_history(history_latents, actions[:, :ctx])

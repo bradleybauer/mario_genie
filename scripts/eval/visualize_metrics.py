@@ -19,22 +19,30 @@ from src.plot_style import apply_plot_style
 apply_plot_style()
 
 
-def load_metrics(checkpoint_dir: str, strict: bool = True) -> tuple[list[dict], dict] | None:
-    checkpoint_dir = Path(checkpoint_dir)
-    if not checkpoint_dir.exists():
-        # Try as a name under checkpoints/
-        checkpoint_dir = Path("checkpoints") / checkpoint_dir
-    if not checkpoint_dir.exists():
-        msg = f"checkpoint directory not found: {checkpoint_dir}"
-        if strict:
-            print(f"Error: {msg}")
-            sys.exit(1)
-        print(f"Warning: skipping {msg}")
-        return None
+def _resolve_checkpoint_input(checkpoint: str) -> tuple[Path, Path]:
+    path = Path(checkpoint)
+    candidates = [path]
+    if not path.exists():
+        candidates.append(Path("checkpoints") / checkpoint)
 
-    ckpt_path = checkpoint_dir / "latest.pt"
-    if not ckpt_path.exists():
-        msg = f"no latest.pt found in {checkpoint_dir}"
+    for candidate in candidates:
+        if candidate.is_file() and candidate.suffix == ".pt":
+            return candidate, candidate.parent
+        if candidate.is_dir():
+            for name in ("latest.pt", "best.pt"):
+                ckpt_path = candidate / name
+                if ckpt_path.is_file():
+                    return ckpt_path, candidate
+
+    msg = f"checkpoint not found: {checkpoint}"
+    raise FileNotFoundError(msg)
+
+
+def load_metrics(checkpoint: str, strict: bool = True) -> tuple[list[dict], dict, Path] | None:
+    try:
+        ckpt_path, checkpoint_dir = _resolve_checkpoint_input(checkpoint)
+    except FileNotFoundError as exc:
+        msg = str(exc)
         if strict:
             print(f"Error: {msg}")
             sys.exit(1)
@@ -50,7 +58,7 @@ def load_metrics(checkpoint_dir: str, strict: bool = True) -> tuple[list[dict], 
         with open(config_path) as f:
             config = json.load(f)
 
-    return metrics, config
+    return metrics, config, checkpoint_dir
 
 
 HW_METRICS = {"gpu_mem_pct", "samples_per_sec", "steps_per_sec", "throughput_mb_per_sec"}
@@ -321,7 +329,7 @@ def plot_compare(
 
 def main():
     parser = argparse.ArgumentParser(description="Visualize training metrics from one or more checkpoints")
-    parser.add_argument("checkpoints", nargs="+", help="Checkpoint directories or run names (pass multiple to compare)")
+    parser.add_argument("checkpoints", nargs="+", help="Checkpoint .pt files, run directories, or run names under checkpoints/ (pass multiple to compare)")
     parser.add_argument("--metrics", nargs="+", help="Specific metrics to plot (default: all numeric metrics)")
     parser.add_argument("--only", nargs="+", metavar="METRIC", help="Only show metrics with these exact names, e.g. --only loss recon")
     parser.add_argument("--smooth", type=int, default=10, help="Smoothing window size (default: 10)")
@@ -339,7 +347,7 @@ def main():
         if loaded is None:
             # strict=True exits, but keep type-checkers happy.
             sys.exit(1)
-        metrics, config = loaded
+        metrics, config, _ = loaded
         plot_metrics(
             metrics,
             config,
@@ -357,8 +365,8 @@ def main():
             loaded = load_metrics(ckpt, strict=False)
             if loaded is None:
                 continue
-            metrics, config = loaded
-            run_name = Path(ckpt).name
+            metrics, config, checkpoint_dir = loaded
+            run_name = checkpoint_dir.name
             runs.append((run_name, metrics, config))
 
         if not runs:

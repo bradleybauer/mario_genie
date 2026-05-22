@@ -38,9 +38,10 @@ project_root_str = str(PROJECT_ROOT)
 if project_root_str not in sys.path:
     sys.path.insert(0, project_root_str)
 
-from src.models.video_vae import VideoVAE, resolve_latent_grid_size
 from src.models.latent_utils import load_json
-from src.data.video_frames import SUPPORTED_FRAME_SIZES, resize_palette_frames
+from src.models.video_vae import VideoVAE, resolve_latent_grid_size
+from src.models.video_vit_vae import VideoViTVAE
+from src.data.video_frames import SUPPORTED_FRAME_SIZES, resize_palette_frames, validate_frame_size
 from src.path_utils import serialize_project_path
 
 console = Console()
@@ -50,6 +51,13 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Pre-encode normalized frames into VAE latents.")
     parser.add_argument("--data-dir", type=str, default="data/normalized",
                         help="Directory containing normalized .npz files.")
+    parser.add_argument(
+        "--frame-size",
+        type=int,
+        default=None,
+        choices=SUPPORTED_FRAME_SIZES,
+        help="Resize frames to this square size before VAE encoding.",
+    )
     parser.add_argument("--output-dir", type=str, default=None,
                         help="Directory to write latent .npz files (defaults to data/latents.")
     parser.add_argument("--video-vae-checkpoint", type=str, default=None,
@@ -76,6 +84,7 @@ def parse_args() -> argparse.Namespace:
         help="Skip encoding and recompute latent_stats.json from existing latent .npz files in output-dir.",
     )
     args = parser.parse_args()
+    args.frame_size = validate_frame_size(args.frame_size)
     if args.output_dir is None:
         args.output_dir = "data/latents" if args.frame_size == 224 else f"data/latents_{args.frame_size}"
     if not args.stats_only and not args.video_vae_checkpoint:
@@ -96,6 +105,41 @@ def infer_vae_config_path(args: argparse.Namespace) -> Path:
     )
 
 
+def config_value(
+    model_cfg: dict[str, Any],
+    training_cfg: dict[str, Any],
+    legacy_cfg: dict[str, Any],
+    name: str,
+    default: object,
+) -> object:
+    return model_cfg.get(name, training_cfg.get(name, legacy_cfg.get(name, default)))
+
+
+def normalize_checkpoint_state_dict(state: object) -> dict[str, Any]:
+    state_dict = state["model"] if isinstance(state, dict) and "model" in state else state
+    if not isinstance(state_dict, dict):
+        raise TypeError(f"Expected checkpoint state_dict to be a dict, got {type(state_dict).__name__}")
+    if any(str(key).startswith("_orig_mod.") for key in state_dict):
+        return {str(key).removeprefix("_orig_mod."): value for key, value in state_dict.items()}
+    return state_dict
+
+
+def detect_video_vae_model_type(cfg: dict[str, Any], state_dict: dict[str, Any]) -> str:
+    model_name = str(cfg.get("model_name", "")).lower()
+    model_cfg = dict(cfg.get("model", {}))
+    training_cfg = dict(cfg.get("training", {}))
+    architecture = str(model_cfg.get("architecture", "")).lower()
+    if (
+        model_name == "video_vit_vae"
+        or "vit" in architecture
+        or "vit_architecture" in model_cfg
+        or "vit_architecture" in training_cfg
+        or any(str(key).startswith(("patch_embed.", "patch_merge.", "spatial_pos")) for key in state_dict)
+    ):
+        return "video_vit_vae"
+    return "video_vae"
+
+
 def load_video_vae(
     checkpoint_path: Path,
     config_path: Path,
@@ -104,10 +148,12 @@ def load_video_vae(
 ) -> tuple[torch.nn.Module, dict]:
     cfg = load_json(config_path)
     model_cfg = dict(cfg.get("model", {}))
+    training_cfg = dict(cfg.get("training", {}))
     data_cfg = dict(cfg.get("data", {}))
-    base_channels = int(model_cfg.get("base_channels", cfg.get("base_channels", 64)))
-    latent_channels = int(model_cfg.get("latent_channels", cfg.get("latent_channels", 64)))
-    temporal_downsample = int(model_cfg.get("temporal_downsample", cfg.get("temporal_downsample", 0)))
+    base_channels = int(config_value(model_cfg, training_cfg, cfg, "base_channels", 64))
+    latent_channels = int(config_value(model_cfg, training_cfg, cfg, "latent_channels", 64))
+    temporal_downsample = int(config_value(model_cfg, training_cfg, cfg, "temporal_downsample", 0))
+    dropout = float(config_value(model_cfg, training_cfg, cfg, "dropout", 0.01))
     vae_num_colors = int(data_cfg.get("num_colors", cfg.get("num_colors", num_colors)))
 
     if vae_num_colors != num_colors:
@@ -115,15 +161,32 @@ def load_video_vae(
             f"VAE config expects num_colors={vae_num_colors} but palette has {num_colors}."
         )
 
-    vae = VideoVAE(
-        num_colors=vae_num_colors,
-        base_channels=base_channels,
-        latent_channels=latent_channels,
-        temporal_downsample=temporal_downsample,
-        latent_grid_size=resolve_latent_grid_size(model_cfg, cfg),
-    )
     state = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    state_dict = state["model"] if isinstance(state, dict) and "model" in state else state
+    state_dict = normalize_checkpoint_state_dict(state)
+    model_type = detect_video_vae_model_type(cfg, state_dict)
+
+    common_kwargs = {
+        "num_colors": vae_num_colors,
+        "base_channels": base_channels,
+        "latent_channels": latent_channels,
+        "temporal_downsample": temporal_downsample,
+        "dropout": dropout,
+        "latent_grid_size": resolve_latent_grid_size(model_cfg, cfg),
+    }
+    if model_type == "video_vit_vae":
+        vae = VideoViTVAE(
+            **common_kwargs,
+            hidden_dim=config_value(model_cfg, training_cfg, cfg, "vit_hidden_dim", None),
+            depth=int(config_value(model_cfg, training_cfg, cfg, "vit_depth", 6)),
+            num_heads=int(config_value(model_cfg, training_cfg, cfg, "vit_heads", 8)),
+            mlp_ratio=float(config_value(model_cfg, training_cfg, cfg, "vit_mlp_ratio", 4.0)),
+            max_temporal_positions=int(config_value(model_cfg, training_cfg, cfg, "vit_max_temporal_positions", 512)),
+            encoder_attention_window=int(config_value(model_cfg, training_cfg, cfg, "vit_encoder_attention_window", 16)),
+            decoder_attention_window=config_value(model_cfg, training_cfg, cfg, "vit_decoder_attention_window", None),
+            architecture=str(config_value(model_cfg, training_cfg, cfg, "vit_architecture", "overlap-causal")),
+        )
+    else:
+        vae = VideoVAE(**common_kwargs)
     vae.load_state_dict(state_dict)
     vae.to(device)
     vae.eval()
@@ -131,11 +194,15 @@ def load_video_vae(
         p.requires_grad_(False)
 
     summary = {
+        "model_name": model_type,
         "base_channels": base_channels,
         "latent_channels": latent_channels,
         "temporal_downsample": temporal_downsample,
         "num_colors": vae_num_colors,
+        "latent_grid_size": int(common_kwargs["latent_grid_size"]),
     }
+    if model_type == "video_vit_vae":
+        summary["vit_architecture"] = str(config_value(model_cfg, training_cfg, cfg, "vit_architecture", "overlap-causal"))
     return vae, summary
 
 

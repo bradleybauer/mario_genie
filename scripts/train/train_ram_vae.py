@@ -39,9 +39,7 @@ apply_plot_style()
 from src.data.normalized_dataset import NormalizedSequenceDataset
 from src.models.ram_vae import RAMVAE
 from src.system_info import collect_system_info, print_system_info
-from src.training.mlflow_utils import MLflowRun, parse_mlflow_tags
 from src.training.trainer_common import (
-    add_mlflow_args,
     build_trainer_config,
     build_warmup_cosine_scheduler,
     configure_cuda_runtime,
@@ -123,12 +121,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--resume-from", type=str, default=None)
-    add_mlflow_args(parser)
     args = parser.parse_args()
-    try:
-        args.mlflow_tags = parse_mlflow_tags(args.mlflow_tag)
-    except ValueError as exc:
-        parser.error(str(exc))
     if not (0.0 <= args.dropout < 1.0):
         parser.error("--dropout must be in [0, 1)")
     return args
@@ -445,22 +438,8 @@ def main() -> None:
             "temporal_downsample": int(args.temporal_downsample),
         },
     )
-    mlflow_run = MLflowRun.create(
-        enabled=is_main_process and args.mlflow,
-        experiment_name=args.mlflow_experiment,
-        run_name=args.mlflow_run_name or args.run_name or output_dir.name,
-        tracking_uri=args.mlflow_tracking_uri,
-        tags={
-            "model_name": "ram_vae",
-            "script": Path(__file__).name,
-            "output_dir": str(output_dir),
-            **args.mlflow_tags,
-        },
-    )
     if is_main_process:
         save_json(output_dir / "config.json", config, indent=2)
-        mlflow_run.log_params(config)
-        mlflow_run.log_artifact(output_dir / "config.json")
         console.print(f"Training RAM VAE on {len(train_dataset)} samples")
         console.print(f"Output directory: {output_dir}")
         console.print(f"Device: {device}")
@@ -536,7 +515,6 @@ def main() -> None:
                 if is_main_process:
                     train_row.update(gpu_stats(device))
                     metrics.append(train_row)
-                    mlflow_run.log_metrics(train_row)
 
                     status = (
                         f"loss={loss.item():.5f} recon={recon_loss.item():.5f} "
@@ -591,7 +569,6 @@ def main() -> None:
                 eval_metrics["lr"] = float(scheduler.get_last_lr()[0])
                 eval_metrics["train_grad_norm"] = grad_norm
                 metrics.append(eval_metrics)
-                mlflow_run.log_metrics(eval_metrics)
                 save_metrics_json(output_dir / "metrics.json", metrics)
 
                 eval_line = (
@@ -647,10 +624,6 @@ def main() -> None:
 
     if is_main_process:
         save_metrics_json(output_dir / "metrics.json", metrics)
-        mlflow_run.log_artifact(output_dir / "metrics.json")
-        if args.mlflow_log_artifacts:
-            mlflow_run.log_artifacts(output_dir)
-        mlflow_run.finish()
 
         console.print(f"Training complete. Best eval loss: {best_eval:.6f}")
         console.print(f"Output: {output_dir}")

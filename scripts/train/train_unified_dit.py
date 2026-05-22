@@ -58,9 +58,7 @@ from src.models.latent_utils import (
 from src.models.video_latent_dit_unified import VideoLatentDiTUnified
 from src.path_utils import resolve_workspace_path
 from src.system_info import collect_system_info, print_system_info
-from src.training.mlflow_utils import MLflowRun, parse_mlflow_tags
 from src.training.trainer_common import (
-    add_mlflow_args,
     build_trainer_config,
     build_warmup_cosine_scheduler,
     configure_cuda_runtime,
@@ -210,13 +208,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume-from", type=str, default=None)
-    add_mlflow_args(parser)
 
     args = parser.parse_args()
-    try:
-        args.mlflow_tags = parse_mlflow_tags(args.mlflow_tag)
-    except ValueError as exc:
-        parser.error(str(exc))
 
     if args.context_latents < 1:
         parser.error("--context-latents must be >= 1")
@@ -398,7 +391,13 @@ def denoise_future_segment_unified(
     def velocity_fn(current_future: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         model_input = torch.cat((history_latents, current_future), dim=2)
         with autocast_ctx():
-            return model(model_input, actions, t, ctx, action_cond_scale=action_cfg_scale)
+            velocity_cond = model(model_input, actions, t, ctx, action_cond_scale=1.0)
+            if math.isclose(float(action_cfg_scale), 1.0):
+                return velocity_cond
+            velocity_uncond = model(model_input, actions, t, ctx, action_cond_scale=0.0)
+            return velocity_uncond + float(action_cfg_scale) * (
+                velocity_cond - velocity_uncond
+            )
 
     return integrate_flow_ode(
         future,
@@ -890,22 +889,8 @@ def main() -> None:
             "diffusers_version": diffusers_version,
         },
     )
-    mlflow_run = MLflowRun.create(
-        enabled=accelerator.is_main_process and args.mlflow,
-        experiment_name=args.mlflow_experiment,
-        run_name=args.mlflow_run_name or args.run_name or output_dir.name,
-        tracking_uri=args.mlflow_tracking_uri,
-        tags={
-            "model_name": "unified_dit",
-            "script": Path(__file__).name,
-            "output_dir": str(output_dir),
-            **args.mlflow_tags,
-        },
-    )
     if accelerator.is_main_process:
         save_json(output_dir / "config.json", config, indent=2)
-        mlflow_run.log_params(config)
-        mlflow_run.log_artifact(output_dir / "config.json")
 
     error_buffer = ResidualErrorBuffer(args.error_buffer_size, clip_abs=args.error_buffer_clip)
 
@@ -1127,7 +1112,6 @@ def main() -> None:
                 }
                 train_entry.update(gpu_stats(device))
                 metrics.append(train_entry)
-                mlflow_run.log_metrics(train_entry)
                 with train_log_path.open("a") as fh:
                     fh.write(json.dumps(train_entry) + "\n")
                 if not use_live:
@@ -1184,7 +1168,6 @@ def main() -> None:
                 eval_cgnorms = _component_gnorms(accelerator.unwrap_model(model))
                 eval_metrics.update({f"grad_norm_{k}": v for k, v in eval_cgnorms.items()})
                 metrics.append(eval_metrics)
-                mlflow_run.log_metrics(eval_metrics)
 
                 eval_line = (
                     f"eval step={step:06d} flow_loss={eval_metrics['flow_loss']:.6f} "
@@ -1325,10 +1308,6 @@ def main() -> None:
 
     if accelerator.is_main_process:
         save_metrics_json(output_dir / "metrics.json", metrics)
-        mlflow_run.log_artifact(output_dir / "metrics.json")
-        if args.mlflow_log_artifacts:
-            mlflow_run.log_artifacts(output_dir)
-        mlflow_run.finish()
         console.print(f"Training complete. Best eval flow_loss={best_eval:.6f}")
 
 

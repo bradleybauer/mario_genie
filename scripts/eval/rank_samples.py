@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import sys
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -34,7 +35,9 @@ if project_root_str not in sys.path:
     sys.path.insert(0, project_root_str)
 
 from src.models.video_vae import VideoVAE, resolve_latent_grid_size
+from src.models.video_vit_vae import VideoViTVAE
 from src.data.normalized_dataset import NormalizedSequenceDataset, load_palette_tensor
+from src.data.video_frames import validate_frame_size
 from src.training.palette_video_vae_training import (
     frames_to_one_hot,
     save_video_preview,
@@ -132,28 +135,64 @@ def _load_run_config(checkpoint_path: Path) -> dict:
         return json.load(handle)
 
 
-def _build_model_from_config(config: dict, num_colors: int, device: torch.device) -> VideoVAE:
+def _config_value(model_cfg: dict, training_cfg: dict, config: dict, name: str, default: object) -> object:
+    return model_cfg.get(name, training_cfg.get(name, config.get(name, default)))
+
+
+def _detect_model_type(config: dict) -> str:
     model_name = config.get("model_name", "")
     model_cfg = dict(config.get("model", {}))
-    data_cfg = dict(config.get("data", {}))
+    training_cfg = dict(config.get("training", {}))
     normalized_model_name = model_name
     if model_name.endswith("video_vae") and model_name != "video_vae" and "_" in model_name:
         normalized_model_name = model_name.split("_", maxsplit=1)[-1]
 
-    if model_name and normalized_model_name != "video_vae":
+    architecture = str(model_cfg.get("architecture", "")).lower()
+    if (
+        model_name == "video_vit_vae"
+        or normalized_model_name == "video_vit_vae"
+        or "vit" in architecture
+        or "vit_architecture" in model_cfg
+        or "vit_architecture" in training_cfg
+    ):
+        return "video_vit_vae"
+    return "video_vae"
+
+
+def _build_model_from_config(config: dict, num_colors: int, device: torch.device) -> torch.nn.Module:
+    model_name = config.get("model_name", "")
+    model_cfg = dict(config.get("model", {}))
+    training_cfg = dict(config.get("training", {}))
+    resolved_model_type = _detect_model_type(config)
+
+    if model_name and resolved_model_type not in {"video_vae", "video_vit_vae"}:
         raise ValueError(
             "Unsupported model_name in config: "
-            f"{model_name!r}. This script currently supports only 'video_vae'."
+            f"{model_name!r}. This script currently supports only 'video_vae' and 'video_vit_vae'."
         )
 
-    model = VideoVAE(
-        num_colors=num_colors,
-        base_channels=int(model_cfg.get("base_channels", config.get("base_channels", 64))),
-        latent_channels=int(model_cfg.get("latent_channels", config.get("latent_channels", 64))),
-        temporal_downsample=int(model_cfg.get("temporal_downsample", config.get("temporal_downsample", 0))),
-        latent_grid_size=resolve_latent_grid_size(model_cfg, config),
-        dropout=float(model_cfg.get("dropout", config.get("dropout", 0.0))),
-    ).to(device)
+    common_kwargs = {
+        "num_colors": num_colors,
+        "base_channels": int(_config_value(model_cfg, training_cfg, config, "base_channels", 64)),
+        "latent_channels": int(_config_value(model_cfg, training_cfg, config, "latent_channels", 64)),
+        "temporal_downsample": int(_config_value(model_cfg, training_cfg, config, "temporal_downsample", 0)),
+        "latent_grid_size": resolve_latent_grid_size(model_cfg, config),
+        "dropout": float(_config_value(model_cfg, training_cfg, config, "dropout", 0.0)),
+    }
+    if resolved_model_type == "video_vit_vae":
+        model = VideoViTVAE(
+            **common_kwargs,
+            hidden_dim=_config_value(model_cfg, training_cfg, config, "vit_hidden_dim", None),
+            depth=int(_config_value(model_cfg, training_cfg, config, "vit_depth", 6)),
+            num_heads=int(_config_value(model_cfg, training_cfg, config, "vit_heads", 8)),
+            mlp_ratio=float(_config_value(model_cfg, training_cfg, config, "vit_mlp_ratio", 4.0)),
+            max_temporal_positions=int(_config_value(model_cfg, training_cfg, config, "vit_max_temporal_positions", 512)),
+            encoder_attention_window=int(_config_value(model_cfg, training_cfg, config, "vit_encoder_attention_window", 16)),
+            decoder_attention_window=_config_value(model_cfg, training_cfg, config, "vit_decoder_attention_window", None),
+            architecture=str(_config_value(model_cfg, training_cfg, config, "vit_architecture", "overlap-causal")),
+        ).to(device)
+    else:
+        model = VideoVAE(**common_kwargs).to(device)
     model.eval()
     return model
 
@@ -182,9 +221,17 @@ def _score_batch(
     num_colors: int,
     onehot_dtype: torch.dtype,
     onehot_buffer: torch.Tensor | None,
+    autocast_enabled: bool,
+    autocast_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     inputs = frames_to_one_hot(frames, num_colors=num_colors, dtype=onehot_dtype, out=onehot_buffer)
-    outputs = model(inputs, sample_posterior=False)
+    autocast_ctx = (
+        torch.autocast(device_type="cuda", dtype=autocast_dtype)
+        if autocast_enabled
+        else nullcontext()
+    )
+    with autocast_ctx:
+        outputs = model(inputs, sample_posterior=False)
     logits = outputs.logits
     targets = frames
 
@@ -214,6 +261,7 @@ def main() -> None:
     palette = load_palette_tensor(data_dir).to(device)
     num_colors = int(palette.shape[0])
 
+    model_name = _detect_model_type(config)
     model = _build_model_from_config(config, num_colors=num_colors, device=device)
     raw_checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     state_dict, step = _extract_model_state(raw_checkpoint)
@@ -226,7 +274,18 @@ def main() -> None:
 
     onehot_dtype_name = args.onehot_dtype or str(training_cfg.get("onehot_dtype", config.get("onehot_dtype", "float32")))
     onehot_dtype = _resolve_dtype(onehot_dtype_name)
-    frame_size = int(data_cfg.get("frame_height", 224))
+    autocast_enabled = device.type == "cuda" and onehot_dtype in {torch.float16, torch.bfloat16}
+    autocast_dtype = onehot_dtype
+    if autocast_enabled and autocast_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        print("CUDA bfloat16 autocast unsupported; falling back to float16 autocast.")
+        autocast_dtype = torch.float16
+    if not autocast_enabled and onehot_dtype != torch.float32:
+        print(
+            "Non-autocast evaluation requires float32 one-hot inputs; "
+            f"overriding requested dtype {onehot_dtype_name!r} to 'float32'."
+        )
+        onehot_dtype = torch.float32
+    frame_size = validate_frame_size(data_cfg.get("frame_height", data_cfg.get("frame_size")))
 
     dataset = NormalizedSequenceDataset(
         data_dir=data_dir,
@@ -270,6 +329,8 @@ def main() -> None:
                 num_colors=num_colors,
                 onehot_dtype=onehot_dtype,
                 onehot_buffer=onehot_buffer,
+                autocast_enabled=autocast_enabled,
+                autocast_dtype=autocast_dtype,
             )
 
             batch_size = frames.shape[0]
@@ -327,7 +388,7 @@ def main() -> None:
         "checkpoint": str(checkpoint_path),
         "step": step,
         "num_scored": len(results),
-        "model_name": "video_vae",
+        "model_name": model_name,
         "clip_frames": clip_frames,
         "data_dir": str(data_dir),
         "mean_loss": float(losses.mean()),
@@ -352,7 +413,12 @@ def main() -> None:
         sample = dataset[item.dataset_idx]
         frames = sample["frames"].unsqueeze(0).to(device)
         inputs = frames_to_one_hot(frames.long(), num_colors=num_colors, dtype=onehot_dtype)
-        with torch.no_grad():
+        autocast_ctx = (
+            torch.autocast(device_type="cuda", dtype=autocast_dtype)
+            if autocast_enabled
+            else nullcontext()
+        )
+        with torch.no_grad(), autocast_ctx:
             outputs = model(inputs, sample_posterior=False)
         logits = outputs.logits
         targets = frames.long()
