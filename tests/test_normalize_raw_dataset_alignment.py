@@ -10,6 +10,7 @@ from scripts.collect.normalize_raw_dataset import (
     corrected_selected_ram,
     corrected_stat_source,
     rgb_to_palette_indices,
+    run_tasks,
     unique_byte_values,
     update_corrected_column_hash,
 )
@@ -175,3 +176,12 @@ def test_compute_ram_column_stats_handles_byte_valued_uint16_ram() -> None:
     np.testing.assert_array_equal(ram_min, np.array([3, 1, 7], dtype=np.uint16))
     np.testing.assert_array_equal(ram_max, np.array([8, 2, 9], dtype=np.uint16))
     assert unique_per_col == [[3, 5, 8], [1, 2], [7, 9]]
+
+
+def test_run_tasks_accepts_sparse_original_indices() -> None:
+    def fn(index: int) -> dict[str, object]:
+        return {"index": index, "name": f"item-{index}"}
+
+    results = run_tasks([0, 2], description="test sparse tasks", fn=fn)
+
+    assert [result["index"] for result in results] == [0, 2]

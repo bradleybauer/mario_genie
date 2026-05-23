@@ -691,7 +691,7 @@ def run_tasks(
     if not tasks:
         return []
 
-    results: list[dict[str, Any] | None] = [None] * len(tasks)
+    results: list[dict[str, Any]] = []
     start_time = time.time()
     completed = 0
 
@@ -704,7 +704,7 @@ def run_tasks(
             task_started_at = time.perf_counter()
             result = fn(task)
             task_returned_at = time.perf_counter()
-            results[result["index"]] = result
+            results.append(result)
             completed += 1
             elapsed = max(time.time() - start_time, 1e-9)
             progress.update(task_id, advance=1, rate=completed / elapsed)
@@ -716,7 +716,7 @@ def run_tasks(
                 f"runner bookkeeping {bookkeeping_elapsed:.3f}s"
             )
 
-    return [result for result in results if result is not None]
+    return results
 
 
 def deduplicate_vary_together(
