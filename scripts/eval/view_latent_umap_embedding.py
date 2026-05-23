@@ -705,16 +705,6 @@ def write_reduced_features(
     log(f"PCA feature write finished in {format_seconds(time.perf_counter() - started)}")
     return reduced
 
-
-def load_reduced_features(paths: ArtifactPaths, dataset: DatasetIndex) -> np.memmap:
-    reduced = np.load(paths.reduced_features, mmap_mode="r")
-    if reduced.ndim != 2 or reduced.shape[0] != dataset.total_points:
-        raise ValueError(
-            f"{paths.reduced_features} has shape {tuple(reduced.shape)}; expected ({dataset.total_points}, pca_dims)"
-        )
-    return reduced
-
-
 def choose_umap_backend(requested: str) -> tuple[str, Any]:
     if requested in ("auto", "cuml"):
         try:

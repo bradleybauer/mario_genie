@@ -11,7 +11,6 @@ from src.data.oam_sprite_mask import (
     align_nes_mask_to_normalized_frame,
     center_crop_mask,
     extract_oam_from_ram_frame,
-    load_oam_from_raw_ram,
     rasterize_oam_rectangles,
     resize_mask_nearest,
 )
@@ -104,13 +103,12 @@ def test_extract_oam_from_ram_frame_rejects_incomplete_metadata(tmp_path) -> Non
         extract_oam_from_ram_frame(ram_frame, data_dir=tmp_path)
 
 
-def test_load_oam_from_raw_ram_uses_matching_recording_stem(tmp_path) -> None:
+def test_extract_oam_from_ram_frame_falls_back_to_dense_ram(tmp_path) -> None:
     raw_ram = np.zeros((2, 2048), dtype=np.uint8)
     expected_oam = np.arange(OAM_NUM_BYTES, dtype=np.uint8)
     raw_ram[1, OAM_START_ADDRESS:OAM_START_ADDRESS + OAM_NUM_BYTES] = expected_oam
-    np.save(tmp_path / "sample.name.ram.npy", raw_ram)
 
-    oam_frame = load_oam_from_raw_ram(tmp_path, "sample.name.npz", 1)
+    oam_frame = extract_oam_from_ram_frame(raw_ram[1], data_dir=tmp_path)
 
     np.testing.assert_array_equal(oam_frame.values, expected_oam)
-    assert oam_frame.source == "sample.name.ram.npy:0x0200-0x02ff"
+    assert oam_frame.source == "dense ram:0x0200-0x02ff"

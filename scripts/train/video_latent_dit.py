@@ -456,22 +456,6 @@ def latents_to_frame_indices(
         logits = vae.decode(latents)
     return logits.argmax(dim=1)
 
-
-def save_preview_image(
-    path: Path,
-    *,
-    frames_gt: torch.Tensor,
-    frames_sample: torch.Tensor,
-    palette: torch.Tensor,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pal = (palette.detach().cpu().clamp(0, 1).numpy() * 255).astype(np.uint8)
-    gt_rgb = pal[frames_gt.detach().cpu().numpy()]
-    sa_rgb = pal[frames_sample.detach().cpu().numpy()]
-    rows = [np.concatenate((gt_rgb[t], sa_rgb[t]), axis=1) for t in range(gt_rgb.shape[0])]
-    Image.fromarray(np.concatenate(rows, axis=0)).save(path)
-
-
 def save_rollout_preview(
     path: Path,
     *,

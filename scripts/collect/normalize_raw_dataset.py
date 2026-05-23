@@ -69,10 +69,8 @@ AUDIO_SAMPLE_RATE = 24000  # Retains 98.5% of dataset spectral energy
 AUDIO_DTYPE = np.int16
 RGB_LUT_SIZE = 1 << 24
 RGB_LUT_SENTINEL = 255
-PALETTE_MAP_CHUNK_PIXELS = 4_000_000
 PALETTE_COUNT_BLOCK_PIXELS = 1_000_000
 BYTE_VALUE_COUNT = 256
-RAM_STATS_CHUNK_ROWS = 8192
 
 CONSOLE = Console()
 
@@ -265,11 +263,6 @@ def decode_avi_and_audio(
     audio = np.frombuffer(audio_result.stdout, dtype=AUDIO_DTYPE)
 
     return rgb, audio, fps
-
-
-def center_crop(frames: np.ndarray) -> np.ndarray:
-    """Center crop (N, 240, 256, 3) → (N, 224, 224, 3)."""
-    return frames[:, CROP_Y0:CROP_Y0 + CROP_H, CROP_X0:CROP_X0 + CROP_W]
 
 
 def rgb_to_palette_indices(

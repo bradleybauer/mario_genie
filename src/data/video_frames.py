@@ -3,8 +3,6 @@ from __future__ import annotations
 import numpy as np
 
 
-NES_FRAME_HEIGHT = 240
-NES_FRAME_WIDTH = 256
 CANONICAL_FRAME_HEIGHT = 224
 CANONICAL_FRAME_WIDTH = 224
 SUPPORTED_FRAME_SIZES = (112, 224)

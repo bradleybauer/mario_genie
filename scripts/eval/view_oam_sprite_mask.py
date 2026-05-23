@@ -31,7 +31,6 @@ from src.data.oam_sprite_mask import (
     align_nes_mask_to_normalized_frame,
     count_visible_oam_sprites,
     extract_oam_frame,
-    load_oam_from_raw_ram,
     rasterize_oam_rectangles,
 )
 

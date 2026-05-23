@@ -1,4 +1,4 @@
-"""Tests for auxiliary heads (next-frame predictor, temporal smoothness, RAM alignment)."""
+"""Tests for auxiliary heads (next-frame predictor and temporal smoothness)."""
 from __future__ import annotations
 
 import torch
@@ -6,9 +6,7 @@ import pytest
 
 from src.models.auxiliary_heads import (
     NextFramePredictor,
-    RAMAlignmentHead,
     align_actions_to_latent_time,
-    align_ram_to_latent_time,
     temporal_smoothness_loss,
 )
 
@@ -22,7 +20,6 @@ T_LAT = 10        # latent temporal frames
 H, W = 7, 7       # spatial latent size
 T_INPUT = 19       # input frames (clip_frames=16 + context_frames=3)
 NUM_ACTIONS = 42
-RAM_DIM = 32
 PROJECTED_C = C // 2
 FLATTENED_PROJECTED_DIM = PROJECTED_C * H * W
 
@@ -35,11 +32,6 @@ def posterior_mean() -> torch.Tensor:
 @pytest.fixture
 def actions() -> torch.Tensor:
     return torch.randint(0, NUM_ACTIONS, (B, T_INPUT))
-
-
-@pytest.fixture
-def ram_mean() -> torch.Tensor:
-    return torch.randn(B, T_INPUT, RAM_DIM)
 
 
 # ---------------------------------------------------------------------------
@@ -55,28 +47,6 @@ class TestAlignActionsToLatentTime:
         aligned = align_actions_to_latent_time(actions, T_LAT)
         for k in range(T_LAT):
             assert (aligned[:, k] == actions[:, 2 * k]).all()
-
-
-class TestAlignRamToLatentTime:
-    def test_output_shape(self, ram_mean: torch.Tensor) -> None:
-        aligned = align_ram_to_latent_time(ram_mean, T_LAT)
-        assert aligned.shape == (B, T_LAT, RAM_DIM)
-
-    def test_pair_averaging(self) -> None:
-        # Deterministic test: ram_mean has frame values 0..7
-        T = 8
-        ram = torch.arange(T, dtype=torch.float32).view(1, T, 1).expand(1, T, 2)
-        aligned = align_ram_to_latent_time(ram, t_lat=4)
-        # Pair (0,1) -> 0.5, (2,3) -> 2.5, (4,5) -> 4.5, (6,7) -> 6.5
-        expected = torch.tensor([0.5, 2.5, 4.5, 6.5]).view(1, 4, 1).expand(1, 4, 2)
-        assert torch.allclose(aligned, expected)
-
-    def test_odd_length_padding(self) -> None:
-        T = 5
-        ram = torch.ones(1, T, RAM_DIM)
-        # Should handle odd T by padding last frame
-        aligned = align_ram_to_latent_time(ram, t_lat=3)
-        assert aligned.shape == (1, 3, RAM_DIM)
 
 
 # ---------------------------------------------------------------------------
@@ -146,47 +116,3 @@ class TestTemporalSmoothness:
         loss = temporal_smoothness_loss(posterior_mean)
         loss.backward()
         assert posterior_mean.grad is not None
-
-
-# ---------------------------------------------------------------------------
-# RAM Alignment
-# ---------------------------------------------------------------------------
-
-class TestRAMAlignmentHead:
-    def test_output_shape(self, posterior_mean: torch.Tensor) -> None:
-        head = RAMAlignmentHead(video_latent_dim=C, ram_latent_dim=RAM_DIM)
-        pooled = posterior_mean.mean(dim=(-2, -1)).permute(0, 2, 1)  # (B, T_lat, C)
-        projected = head(pooled)
-        assert projected.shape == (B, T_LAT, RAM_DIM)
-
-    def test_loss_scalar(self, posterior_mean: torch.Tensor, ram_mean: torch.Tensor) -> None:
-        head = RAMAlignmentHead(video_latent_dim=C, ram_latent_dim=RAM_DIM)
-        loss = head.loss(posterior_mean, ram_mean)
-        assert loss.ndim == 0
-        assert loss.item() >= 0
-
-    def test_gradient_flows_to_video_not_ram(
-        self, posterior_mean: torch.Tensor, ram_mean: torch.Tensor
-    ) -> None:
-        ram_mean = ram_mean.clone().requires_grad_(True)
-        head = RAMAlignmentHead(video_latent_dim=C, ram_latent_dim=RAM_DIM)
-        loss = head.loss(posterior_mean, ram_mean)
-        loss.backward()
-        # Gradients should flow to video encoder (posterior_mean)
-        assert posterior_mean.grad is not None
-        assert posterior_mean.grad.abs().sum() > 0
-        # RAM side should be detached (frozen)
-        assert ram_mean.grad is None or ram_mean.grad.abs().sum() == 0
-
-    def test_loss_decreases_with_training(self, posterior_mean: torch.Tensor, ram_mean: torch.Tensor) -> None:
-        head = RAMAlignmentHead(video_latent_dim=C, ram_latent_dim=RAM_DIM)
-        optimizer = torch.optim.Adam(head.parameters(), lr=0.01)
-        pm = posterior_mean.detach()  # Fix encoder output, just train head
-        initial_loss = head.loss(pm, ram_mean).item()
-        for _ in range(50):
-            optimizer.zero_grad()
-            loss = head.loss(pm, ram_mean)
-            loss.backward()
-            optimizer.step()
-        final_loss = head.loss(pm, ram_mean).item()
-        assert final_loss < initial_loss

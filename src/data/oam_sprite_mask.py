@@ -123,28 +123,6 @@ def extract_oam_from_dense_ram_frame(ram_frame: np.ndarray, *, source: str) -> O
     )
 
 
-def load_oam_from_raw_ram(
-    raw_data_dir: Path,
-    recording_name: str,
-    frame_index: int,
-) -> OamFrame:
-    """Load CPU-side OAM for a normalized recording from its raw .ram.npy sidecar."""
-    raw_ram_path = raw_data_dir / f"{Path(recording_name).stem}.ram.npy"
-    if not raw_ram_path.is_file():
-        raise FileNotFoundError(f"Raw RAM sidecar not found: {raw_ram_path}")
-
-    ram = np.load(raw_ram_path, mmap_mode="r")
-    if not 0 <= frame_index < int(ram.shape[0]):
-        raise IndexError(
-            f"frame-index must be in [0, {int(ram.shape[0]) - 1}] for {raw_ram_path.name}, "
-            f"got {frame_index}"
-        )
-    return extract_oam_from_dense_ram_frame(
-        ram[frame_index],
-        source=f"{raw_ram_path.name}:0x0200-0x02ff",
-    )
-
-
 def extract_oam_frame(
     npz: Any,
     frame_index: int,

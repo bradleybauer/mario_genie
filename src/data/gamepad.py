@@ -14,11 +14,9 @@ from dataclasses import dataclass
 import evdev
 try:
     import usb.core as usb_core
-    import usb.util as usb_util
     _HAS_PYUSB = True
 except Exception:
     usb_core = None
-    usb_util = None
     _HAS_PYUSB = False
 
 # -- Xbox One GIP protocol constants --

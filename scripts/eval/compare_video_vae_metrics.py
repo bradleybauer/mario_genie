@@ -19,7 +19,6 @@ import json
 import re
 import sys
 from collections import OrderedDict, defaultdict
-from functools import lru_cache
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -35,7 +34,6 @@ if project_root_str not in sys.path:
 
 from src.plot_style import apply_plot_style, BASE_PLOT_RC, DEFAULT_SAVE_DPI, build_plot_rc, scale_figsize
 apply_plot_style()
-from src.config import SEQUENCE_LENGTH
 
 
 def smooth(values: list[float], sigma: float) -> np.ndarray:
@@ -55,16 +53,6 @@ def _format_elapsed(seconds: float) -> str:
     if minutes > 0:
         return f"{minutes}m{secs:02d}s"
     return f"{secs}s"
-
-
-LAYER_ABBREVIATIONS = {
-    "compress_space": "cs",
-    "compress_time": "ct",
-    "attend_space": "as",
-    "attend_time": "at",
-    "consecutive_residual": "r",
-    "residual": "r",
-}
 
 DISTINCT_COLORS = [
     tuple(color) for color in plt.get_cmap("tab10")(np.linspace(0, 1, 10))
@@ -292,15 +280,6 @@ def extract_run_property(run: dict, prop: str) -> str:
     return str(_cfg_get(cfg, prop, "?"))
 
 
-def abbreviate_layer_component(component: str) -> str:
-    """Shorten verbose layer names for compact summary tables."""
-    name, sep, value = component.partition(":")
-    abbreviated_name = LAYER_ABBREVIATIONS.get(name, name)
-    if not sep:
-        return abbreviated_name
-    return f"{abbreviated_name}{sep}{value}"
-
-
 def resolve_data_dir(run: dict) -> Path | None:
     """Resolve a run's configured data directory to an existing path."""
     data_dir = _cfg_get(run["config"], "data_dir")
@@ -322,84 +301,6 @@ def resolve_data_dir(run: dict) -> Path | None:
         if candidate.exists():
             return candidate.resolve()
     return None
-
-
-@lru_cache(maxsize=None)
-def count_dataset_sequences(data_dir: str, sequence_length: int) -> int | None:
-    """Approximate dataset size from saved session metadata."""
-    root = Path(data_dir)
-    meta_files = sorted(root.rglob("session_*.meta.json"))
-    if not meta_files:
-        return None
-
-    total_sequences = 0
-    for meta_file in meta_files:
-        with open(meta_file) as f:
-            meta = json.load(f)
-        num_frames = meta.get("num_frames", 0)
-        if num_frames >= sequence_length:
-            total_sequences += (num_frames - sequence_length) // sequence_length + 1
-    return total_sequences
-
-
-def estimate_train_sample_count(run: dict) -> int | None:
-    """Estimate the effective training-set size used by a run."""
-    cfg = run["config"]
-    data_dir = resolve_data_dir(run)
-    if data_dir is None:
-        return None
-
-    sequence_length = int(_cfg_get(cfg, "sequence_length", SEQUENCE_LENGTH) or SEQUENCE_LENGTH)
-    total_sequences = count_dataset_sequences(str(data_dir), sequence_length)
-    if total_sequences is None:
-        return None
-
-    overfit_n = int(_cfg_get(cfg, "overfit_n", 0) or 0)
-    if overfit_n > 0:
-        return min(overfit_n, total_sequences)
-
-    eval_samples = int(_cfg_get(cfg, "eval_samples", 0) or 0)
-    if eval_samples > 0 and total_sequences > eval_samples:
-        return total_sequences - eval_samples
-    return total_sequences
-
-
-def get_total_samples(metrics: list[dict]) -> int | None:
-    """Return the latest recorded total sample count."""
-    for metric in reversed(metrics):
-        total_samples = metric.get("total_samples")
-        if total_samples is not None:
-            return int(total_samples)
-    return None
-
-
-def get_total_steps(metrics: list[dict]) -> int:
-    """Return the latest recorded optimizer step count."""
-    last = metrics[-1]
-    if "total_steps" in last:
-        return int(last["total_steps"])
-    return int(last.get("step", 0))
-
-
-def format_dataset_seen_pct(run: dict) -> str:
-    """Render approximate dataset coverage as effective epochs in percent."""
-    train_sample_count = estimate_train_sample_count(run)
-    total_samples = get_total_samples(run["metrics"])
-    if not train_sample_count or total_samples is None:
-        return "?"
-    return f"{(100.0 * total_samples / train_sample_count):.1f}%"
-
-
-def format_dataset_seen_per_step(run: dict) -> str:
-    """Render approximate dataset coverage normalized by steps taken."""
-    train_sample_count = estimate_train_sample_count(run)
-    total_samples = get_total_samples(run["metrics"])
-    total_steps = get_total_steps(run["metrics"])
-    if not train_sample_count or total_samples is None or total_steps <= 0:
-        return "?"
-    seen_pct = 100.0 * total_samples / train_sample_count
-    return f"{(seen_pct / total_steps):.4f}%"
-
 
 def discover_runs(results_dirs: list[str]) -> list[dict]:
     """Find all directories under one or more results trees with config.json and metrics.json."""

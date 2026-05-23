@@ -105,7 +105,7 @@ def test_send_data_with_raw_skips_missing_normalized_dir(tmp_path: Path) -> None
     assert str(project_root / "data" / "normalized") not in synced_sources
 
 
-def test_send_data_raises_when_no_sources_exist(tmp_path: Path) -> None:
+def test_send_data_skips_when_no_sources_exist(tmp_path: Path) -> None:
     worker = mock.Mock()
     worker.project_dir = "/root/mario"
     project_root = tmp_path / "project"
@@ -115,12 +115,9 @@ def test_send_data_raises_when_no_sources_exist(tmp_path: Path) -> None:
         mock.patch.object(send_data, "ssh") as mock_ssh,
         mock.patch.object(send_data, "rsync_to") as mock_rsync,
     ):
-        try:
-            send_data.send_data(worker, include_raw=True)
-        except FileNotFoundError as exc:
-            assert "No local data directories found to sync" in str(exc)
-        else:
-            raise AssertionError("Expected FileNotFoundError")
+        result = send_data.send_data(worker, include_raw=True)
+
+    assert result == "skipped (no local data directories found: normalized, latents, raw)"
 
     mock_ssh.assert_not_called()
     mock_rsync.assert_not_called()

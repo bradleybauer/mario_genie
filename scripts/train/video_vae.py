@@ -86,7 +86,6 @@ MODEL_NAME = "video_vae"
 DEFAULT_OUTPUT_PREFIX = "video_vae"
 MODEL_DESCRIPTION = "Train the Video VAE."
 MODEL_DISPLAY_NAME = "Video VAE"
-SCRIPT_NAME = Path(__file__).name
 MODEL_CLS = VideoVAE
 DOWNSAMPLED_SPATIAL_SIZE = _downsampled_spatial_size
 

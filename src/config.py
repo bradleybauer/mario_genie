@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-SEQUENCE_LENGTH = 16
-
 # Audio front-end defaults for the audio VAE.
 AUDIO_SAMPLE_RATE = 24000
 AUDIO_N_FFT = 400

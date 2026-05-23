@@ -166,7 +166,6 @@ def main() -> None:
     trainer.DEFAULT_OUTPUT_PREFIX = "video_vit_vae"
     trainer.MODEL_DESCRIPTION = "Train the ViT Video VAE."
     trainer.MODEL_DISPLAY_NAME = "ViT Video VAE"
-    trainer.SCRIPT_NAME = Path(__file__).name
     trainer.MODEL_CLS = VideoViTVAE
     trainer.DOWNSAMPLED_SPATIAL_SIZE = _downsampled_spatial_size
     trainer.add_model_specific_args = add_model_specific_args

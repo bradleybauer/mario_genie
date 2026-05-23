@@ -22,7 +22,6 @@ import pygame
 Decoder = Callable[[np.ndarray], list[tuple[str, list[str]]]]
 
 # Memory layout constants (stable-retro FCEUmm core)
-INTERNAL_RAM_SIZE = 0x0800   # 2 KB
 WRAM_OFFSET       = 0x0800   # array index where WRAM starts
 WRAM_SIZE         = 0x2000   # 8 KB
 

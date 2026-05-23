@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 import torch
 
+from src.models.latent_utils import load_latent_normalization
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 project_root_str = str(PROJECT_ROOT)
 if project_root_str not in sys.path:
@@ -26,7 +28,7 @@ def _load_module(module_name: str, file_path: Path):
 
 def test_compute_latent_component_stats_schema(tmp_path: Path) -> None:
     encode_latents = _load_module(
-        "encode_latents_script", PROJECT_ROOT / "scripts" / "collect" / "encode_latents.py"
+        "encode_video_latents_script", PROJECT_ROOT / "scripts" / "collect" / "encode_video_latents.py"
     )
 
     latents_a = np.arange(2 * 3 * 2 * 2, dtype=np.float16).reshape(2, 3, 2, 2)
@@ -62,14 +64,6 @@ def test_compute_latent_component_stats_schema(tmp_path: Path) -> None:
 
 
 def test_load_latent_normalization_requires_component_schema(tmp_path: Path) -> None:
-    pytest.importorskip("diffusers")
-    pytest.importorskip("accelerate")
-
-    train_dit = _load_module(
-        "train_video_latent_dit_script",
-        PROJECT_ROOT / "scripts" / "train" / "train_video_latent_dit.py",
-    )
-
     old_schema = {
         "channel_mean": [0.0, 0.0],
         "channel_std": [1.0, 1.0],
@@ -80,7 +74,7 @@ def test_load_latent_normalization_requires_component_schema(tmp_path: Path) -> 
         json.dump(old_schema, f)
 
     with pytest.raises(ValueError, match="missing latent_stats_version"):
-        train_dit.load_latent_normalization(
+        load_latent_normalization(
             stats_path=old_stats_path,
             latent_channels=2,
             latent_height=2,
@@ -100,7 +94,7 @@ def test_load_latent_normalization_requires_component_schema(tmp_path: Path) -> 
         json.dump(missing_clamped_schema, f)
 
     with pytest.raises(ValueError, match="missing component_mean/component_std_clamped"):
-        train_dit.load_latent_normalization(
+        load_latent_normalization(
             stats_path=missing_clamped_path,
             latent_channels=2,
             latent_height=2,
@@ -120,7 +114,7 @@ def test_load_latent_normalization_requires_component_schema(tmp_path: Path) -> 
     with new_stats_path.open("w") as f:
         json.dump(new_schema, f)
 
-    norm = train_dit.load_latent_normalization(
+    norm = load_latent_normalization(
         stats_path=new_stats_path,
         latent_channels=2,
         latent_height=2,
@@ -140,7 +134,7 @@ def test_load_latent_normalization_requires_component_schema(tmp_path: Path) -> 
         json.dump(unsupported_version_schema, f)
 
     with pytest.raises(ValueError, match="latent_stats_version=3 is not supported"):
-        train_dit.load_latent_normalization(
+        load_latent_normalization(
             stats_path=unsupported_version_path,
             latent_channels=2,
             latent_height=2,
