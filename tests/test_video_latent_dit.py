@@ -38,7 +38,7 @@ def test_forward_output_shape() -> None:
     actions = torch.randint(0, 16, (B, ctx + fut, 2), dtype=torch.long)
     timesteps = torch.rand(B)
 
-    velocity = model(noisy_latents, actions, timesteps, context_latents=ctx)
+    velocity = model(noisy_latents, actions, timesteps)
 
     assert velocity.shape == (B, C, fut, H, W)
 
@@ -49,7 +49,7 @@ def test_forward_single_timestep_broadcasts() -> None:
     noisy_latents = torch.randn(B, 4, ctx + fut, 3, 3)
     actions = torch.randint(0, 8, (B, ctx + fut, 2), dtype=torch.long)
 
-    velocity = model(noisy_latents, actions, torch.tensor([0.5]), context_latents=ctx)
+    velocity = model(noisy_latents, actions, torch.tensor([0.5]))
 
     assert velocity.shape == (B, 4, fut, 3, 3)
 
@@ -64,11 +64,11 @@ def test_encode_decode_matches_forward() -> None:
     timesteps = torch.rand(B)
 
     with torch.no_grad():
-        vel_forward = model(noisy_latents, actions, timesteps, context_latents=ctx)
+        vel_forward = model(noisy_latents, actions, timesteps)
 
         encoded = model.encode_history(noisy_latents[:, :, :ctx], actions[:, :ctx])
         vel_split = model.decode_future(
-            noisy_latents[:, :, ctx:], actions, timesteps, encoded, ctx
+            noisy_latents[:, :, ctx:], actions, timesteps, encoded
         )
 
     assert torch.allclose(vel_forward, vel_split, atol=1e-5)
@@ -87,8 +87,8 @@ def test_encode_history_cached_across_steps() -> None:
     with torch.no_grad():
         encoded = model.encode_history(history, history_actions)
         t = torch.tensor([0.5])
-        v1 = model.decode_future(future, actions, t, encoded, ctx)
-        v2 = model.decode_future(future, actions, t, encoded, ctx)
+        v1 = model.decode_future(future, actions, t, encoded)
+        v2 = model.decode_future(future, actions, t, encoded)
 
     assert torch.allclose(v1, v2)
 
@@ -108,14 +108,12 @@ def test_dropped_action_conditioning_is_invariant_to_action_ids() -> None:
             noisy_latents,
             actions_a,
             timesteps,
-            context_latents=ctx,
             action_cond_scale=dropped,
         )
         vel_b = model(
             noisy_latents,
             actions_b,
             timesteps,
-            context_latents=ctx,
             action_cond_scale=dropped,
         )
 
@@ -136,7 +134,6 @@ def test_encode_decode_matches_forward_when_actions_dropped() -> None:
             noisy_latents,
             actions,
             timesteps,
-            context_latents=ctx,
             action_cond_scale=dropped,
         )
 
@@ -150,7 +147,6 @@ def test_encode_decode_matches_forward_when_actions_dropped() -> None:
             actions,
             timesteps,
             encoded,
-            ctx,
             action_cond_scale=dropped,
         )
 
@@ -163,25 +159,26 @@ def test_rejects_total_frames_exceeding_max_latents() -> None:
     actions = torch.randint(0, 16, (1, 5, 2), dtype=torch.long)
 
     with pytest.raises(ValueError, match="exceeds max_latents"):
-        model(noisy_latents, actions, torch.tensor([0.3]), context_latents=4)
+        model(noisy_latents, actions, torch.tensor([0.3]))
 
 
-def test_rejects_invalid_context_latents() -> None:
+def test_rejects_missing_history_or_future_latent() -> None:
     model = _make_model()
-    noisy_latents = torch.randn(1, 8, 5, 4, 4)
-    actions = torch.randint(0, 16, (1, 5, 2), dtype=torch.long)
+    noisy_latents = torch.randn(1, 8, 1, 4, 4)
+    actions = torch.randint(0, 16, (1, 1, 2), dtype=torch.long)
 
-    with pytest.raises(ValueError, match="context_latents must be >= 1"):
-        model(noisy_latents, actions, torch.tensor([0.5]), context_latents=0)
+    with pytest.raises(ValueError, match="at least one history latent and one future latent"):
+        model(noisy_latents, actions, torch.tensor([0.5]))
 
 
-def test_rejects_multiple_future_latents() -> None:
+def test_treats_last_latent_as_the_single_future() -> None:
     model = _make_model()
     noisy_latents = torch.randn(1, 8, 6, 4, 4)
     actions = torch.randint(0, 16, (1, 6, 2), dtype=torch.long)
 
-    with pytest.raises(ValueError, match="exactly one future latent"):
-        model(noisy_latents, actions, torch.tensor([0.5]), context_latents=4)
+    velocity = model(noisy_latents, actions, torch.tensor([0.5]))
+
+    assert velocity.shape == (1, 8, 1, 4, 4)
 
 
 def test_rejects_scalar_action_timesteps() -> None:
@@ -190,4 +187,4 @@ def test_rejects_scalar_action_timesteps() -> None:
     actions = torch.randint(0, 16, (1, 5), dtype=torch.long)
 
     with pytest.raises(ValueError, match="action_frame_count"):
-        model(noisy_latents, actions, torch.tensor([0.5]), context_latents=4)
+        model(noisy_latents, actions, torch.tensor([0.5]))

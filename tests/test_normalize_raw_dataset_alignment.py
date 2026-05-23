@@ -9,6 +9,7 @@ from scripts.collect.normalize_raw_dataset import (
     corrected_per_frame_array,
     corrected_selected_ram,
     corrected_stat_source,
+    normalized_index_from_pass2_results,
     rgb_to_palette_indices,
     run_tasks,
     unique_byte_values,
@@ -185,3 +186,31 @@ def test_run_tasks_accepts_sparse_original_indices() -> None:
     results = run_tasks([0, 2], description="test sparse tasks", fn=fn)
 
     assert [result["index"] for result in results] == [0, 2]
+
+
+def test_normalized_index_from_pass2_results_uses_cached_metadata() -> None:
+    index = normalized_index_from_pass2_results(
+        [
+            {
+                "filename": "b.npz",
+                "frames_shape": (7, 224, 224),
+                "audio_shape": (7, 401),
+                "ram_shape": (7, 10),
+                "video_fps": 60.0,
+            },
+            {
+                "filename": "a.npz",
+                "frames_shape": (5, 224, 224),
+                "audio_shape": (5, 401),
+                "ram_shape": (5, 10),
+                "video_fps": 60.0,
+            },
+        ]
+    )
+
+    assert index["version"] == 1
+    assert [entry["filename"] for entry in index["files"]] == ["a.npz", "b.npz"]
+    assert index["files"][0]["frame_count"] == 5
+    assert index["files"][0]["frame_shape"] == [224, 224]
+    assert index["files"][0]["audio_width"] == 401
+    assert index["files"][0]["ram_columns"] == 10

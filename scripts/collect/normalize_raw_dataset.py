@@ -618,6 +618,38 @@ def init_pass2_worker(
     _PASS2_OUT_DIR = Path(out_dir_str)
 
 
+def normalized_index_from_pass2_results(pass2_results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build dataset_index.json content from pass-2 output metadata."""
+    from src.data.dataset_index import INDEX_VERSION
+
+    files: list[dict[str, Any]] = []
+    for result in sorted(pass2_results, key=lambda item: item["filename"]):
+        frames_shape = result["frames_shape"]
+        audio_shape = result["audio_shape"]
+        ram_shape = result["ram_shape"]
+        files.append(
+            {
+                "filename": result["filename"],
+                "arrays": [
+                    "frames",
+                    "actions",
+                    "ram",
+                    "audio",
+                    "audio_lengths",
+                    "audio_sample_rate",
+                    "video_fps",
+                ],
+                "frame_count": int(frames_shape[0]),
+                "frame_shape": [int(dim) for dim in frames_shape[1:]],
+                "audio_width": int(audio_shape[1]),
+                "audio_sample_rate": int(AUDIO_SAMPLE_RATE),
+                "video_fps": float(result["video_fps"]),
+                "ram_columns": int(ram_shape[1]),
+            }
+        )
+    return {"version": INDEX_VERSION, "files": files}
+
+
 def process_recording_pass2(task: tuple[int, str, dict[str, Any]]) -> dict[str, Any]:
     """Load cached arrays, remap them, and write a normalized .npz file."""
     if _PASS2_PAL_REMAP is None or _PASS2_ACT_REMAP is None or _PASS2_KEPT_COLS is None or _PASS2_OUT_DIR is None:
@@ -663,10 +695,12 @@ def process_recording_pass2(task: tuple[int, str, dict[str, Any]]) -> dict[str, 
     result = {
         "index": index,
         "name": base.name,
+        "filename": out_path.name,
         "frames_shape": tuple(int(v) for v in frames_out.shape),
         "actions_shape": tuple(int(v) for v in actions_out.shape),
         "ram_shape": tuple(int(v) for v in ram_out.shape),
         "audio_shape": tuple(int(v) for v in audio_out.shape),
+        "video_fps": float(cache_entry["fps"]),
     }
     stage_timer.finish("pass 2: done")
     return result
@@ -956,11 +990,12 @@ def main():
         CONSOLE.print(f"Output in {out_dir}")
 
         # ── Write dataset index for fast loading ─────────────────────────
-        from src.data.dataset_index import build_normalized_index, write_index
+        from src.data.dataset_index import write_index
 
-        ds_index = build_normalized_index(out_dir)
+        index_start = time.perf_counter()
+        ds_index = normalized_index_from_pass2_results(pass2_results)
         idx_path = write_index(out_dir, ds_index)
-        CONSOLE.print(f"Wrote {idx_path}")
+        CONSOLE.print(f"Wrote {idx_path} in {time.perf_counter() - index_start:.2f}s")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 

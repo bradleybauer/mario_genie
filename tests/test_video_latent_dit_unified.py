@@ -37,7 +37,7 @@ def test_unified_forward_output_shape() -> None:
     actions = torch.randint(0, 16, (batch, context_latents + 1, 2), dtype=torch.long)
     timesteps = torch.rand(batch)
 
-    velocity = model(latents, actions, timesteps, context_latents=context_latents)
+    velocity = model(latents, actions, timesteps)
 
     assert velocity.shape == (batch, channels, 1, height, width)
 
@@ -49,4 +49,13 @@ def test_unified_rejects_scalar_action_timesteps() -> None:
     actions = torch.randint(0, 16, (1, context_latents + 1), dtype=torch.long)
 
     with pytest.raises(ValueError, match="action_frame_count"):
-        model(latents, actions, torch.tensor([0.5]), context_latents=context_latents)
+        model(latents, actions, torch.tensor([0.5]))
+
+
+def test_unified_rejects_missing_history_or_future_latent() -> None:
+    model = _make_model()
+    latents = torch.randn(1, 8, 1, 4, 4)
+    actions = torch.randint(0, 16, (1, 1, 2), dtype=torch.long)
+
+    with pytest.raises(ValueError, match="at least one history latent and one future latent"):
+        model(latents, actions, torch.tensor([0.5]))

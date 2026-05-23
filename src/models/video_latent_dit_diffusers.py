@@ -353,6 +353,34 @@ class VideoLatentDiTDiffusers(ModelMixin, ConfigMixin):
                 f"but got min={int(actions.min())}, max={int(actions.max())}"
             )
 
+    def _infer_context_latents_from_history(
+        self,
+        encoded_history: Tensor,
+        *,
+        batch_size: int,
+        height: int,
+        width: int,
+    ) -> int:
+        if encoded_history.ndim != 3:
+            raise ValueError(
+                f"Expected encoded_history (B, tokens, D), got {tuple(encoded_history.shape)}"
+            )
+        if encoded_history.shape[0] != batch_size:
+            raise ValueError(f"Expected encoded_history batch size {batch_size}, got {encoded_history.shape[0]}")
+        if encoded_history.shape[2] != self.d_model:
+            raise ValueError(f"Expected encoded_history width {self.d_model}, got {encoded_history.shape[2]}")
+
+        tokens_per_latent = height * width
+        history_tokens = encoded_history.shape[1]
+        if history_tokens % tokens_per_latent != 0:
+            raise ValueError(
+                f"encoded_history token count {history_tokens} is not divisible by spatial size {tokens_per_latent}"
+            )
+        context_latents = history_tokens // tokens_per_latent
+        if context_latents < 1:
+            raise ValueError("encoded_history must contain at least one history latent")
+        return context_latents
+
     def encode_history(
         self,
         history_latents: Tensor,
@@ -411,7 +439,6 @@ class VideoLatentDiTDiffusers(ModelMixin, ConfigMixin):
         actions: Tensor,
         timesteps: Tensor,
         encoded_history: Tensor,
-        context_latents: int,
         action_cond_scale: Tensor | float | None = None,
     ) -> Tensor:
         if noisy_future.ndim != 5:
@@ -419,7 +446,6 @@ class VideoLatentDiTDiffusers(ModelMixin, ConfigMixin):
                 f"Expected noisy_future (B, C, future_latents, H, W), got {tuple(noisy_future.shape)}"
             )
         batch, channels, future_latents, height, width = noisy_future.shape
-        total_latents = context_latents + future_latents
 
         if channels != self.latent_channels:
             raise ValueError(f"Expected {self.latent_channels} latent channels, got {channels}")
@@ -427,6 +453,13 @@ class VideoLatentDiTDiffusers(ModelMixin, ConfigMixin):
             raise ValueError(
                 f"Diffusers DiT expects exactly one future latent per decode: got {future_latents}"
             )
+        context_latents = self._infer_context_latents_from_history(
+            encoded_history,
+            batch_size=batch,
+            height=height,
+            width=width,
+        )
+        total_latents = context_latents + 1
         if actions.shape != (batch, total_latents, self.action_frame_count):
             raise ValueError(
                 f"actions must be (B={batch}, context+future={total_latents}, "
@@ -491,31 +524,33 @@ class VideoLatentDiTDiffusers(ModelMixin, ConfigMixin):
         latents: Tensor,
         actions: Tensor,
         timesteps: Tensor,
-        context_latents: int,
         action_cond_scale: Tensor | float | None = None,
     ) -> Tensor:
         if latents.ndim != 5:
             raise ValueError(f"Expected latents (B, C, T, H, W), got {tuple(latents.shape)}")
         if actions.ndim != 3:
             raise ValueError(f"Expected actions (B, T, action_frame_count), got {tuple(actions.shape)}")
-        _, _, total_latents, _, _ = latents.shape
-        expected_total_latents = context_latents + 1
-        if context_latents < 1:
+        batch, channels, total_latents, _, _ = latents.shape
+        if channels != self.latent_channels:
+            raise ValueError(f"Expected {self.latent_channels} latent channels, got {channels}")
+        if total_latents < 2:
             raise ValueError(
-                f"context_latents must be >= 1, got {context_latents}"
+                f"Diffusers DiT expects at least one history latent and one future latent, got {total_latents}"
             )
-        if total_latents != expected_total_latents:
+        if total_latents > self.max_latents:
+            raise ValueError(f"total_latents ({total_latents}) exceeds max_latents ({self.max_latents})")
+        if actions.shape != (batch, total_latents, self.action_frame_count):
             raise ValueError(
-                "Diffusers DiT expects exactly one future latent per forward pass: "
-                f"got total_latents={total_latents}, context_latents={context_latents}"
+                f"actions must be (B={batch}, T={total_latents}, "
+                f"action_frame_count={self.action_frame_count}), got {tuple(actions.shape)}"
             )
 
-        clean_history = latents[:, :, :context_latents]
-        noisy_future = latents[:, :, context_latents:]
+        clean_history = latents[:, :, :-1]
+        noisy_future = latents[:, :, -1:]
 
         encoded_history = self.encode_history(
             clean_history,
-            actions[:, :context_latents],
+            actions[:, :-1],
             action_cond_scale=action_cond_scale,
         )
         return self.decode_future(
@@ -523,6 +558,5 @@ class VideoLatentDiTDiffusers(ModelMixin, ConfigMixin):
             actions,
             timesteps,
             encoded_history,
-            context_latents,
             action_cond_scale=action_cond_scale,
         )

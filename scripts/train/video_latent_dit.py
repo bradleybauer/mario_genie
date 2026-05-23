@@ -384,7 +384,6 @@ def denoise_future_segment(
     *,
     history_latents: torch.Tensor,
     actions: torch.Tensor,
-    future_latents: int,
     ode_steps: int,
     ode_sampler: str = "heun",
     action_cfg_scale: float = 1.0,
@@ -394,7 +393,6 @@ def denoise_future_segment(
         accelerator.unwrap_model(model),
         history_latents=history_latents,
         actions=actions,
-        future_latents=future_latents,
         ode_steps=ode_steps,
         ode_sampler=ode_sampler,
         action_cfg_scale=action_cfg_scale,
@@ -409,7 +407,6 @@ def autoregressive_rollout(
     seed_latents: torch.Tensor,
     all_actions: torch.Tensor,
     context_latents: int,
-    future_latents: int,
     total_latents: int,
     ode_steps: int,
     ode_sampler: str = "heun",
@@ -420,13 +417,13 @@ def autoregressive_rollout(
 
     *seed_latents* provides the initial ``context_latents`` of real data.
     At each step, the last ``context_latents`` generated latents become the
-    new history and ``future_latents`` are predicted via ODE integration.
+    new history and one future latent is predicted via ODE integration.
     *all_actions* must cover ``total_latents``.
     """
     generated = seed_latents  # (B, C, context_latents, H, W)
     while generated.shape[2] < total_latents:
         generated_latent_count = generated.shape[2]
-        step_future = min(future_latents, total_latents - generated_latent_count)
+        step_future = 1
         history = generated[:, :, -context_latents:]
         abs_start = generated_latent_count - context_latents
         abs_end = generated_latent_count + step_future
@@ -435,7 +432,6 @@ def autoregressive_rollout(
             model,
             history_latents=history,
             actions=step_actions,
-            future_latents=step_future,
             ode_steps=ode_steps,
             ode_sampler=ode_sampler,
             action_cfg_scale=action_cfg_scale,
@@ -525,7 +521,7 @@ def evaluate(
             model_input = torch.cat((history, noisy_future), dim=2)
 
             with accelerator.autocast():
-                v_pred = raw_model(model_input, actions, t, context_latents)
+                v_pred = raw_model(model_input, actions, t)
 
             flow_losses.append(
                 compute_flow_loss(v_pred, v_target, loss_type=loss_type, huber_delta=huber_delta).item()
@@ -1000,7 +996,6 @@ def main() -> None:
                             model_input,
                             actions,
                             t,
-                            args.context_latents,
                             action_cond_scale=action_cond_scale,
                         )
                         loss = compute_flow_loss(v_pred, v_target, loss_type=args.flow_loss, huber_delta=args.huber_delta)
@@ -1230,7 +1225,6 @@ def main() -> None:
                     try:
                         t0_preview = time.perf_counter()
                         context_latent_count = args.context_latents
-                        rollout_step_latent_count = 1
                         predicted_latent_count = args.preview_rollout_latents
 
                         # Sample a fresh clip of exactly the right length.
@@ -1252,7 +1246,6 @@ def main() -> None:
                             seed_latents=seed_latents,
                             all_actions=reference_actions,
                             context_latents=context_latent_count,
-                            future_latents=rollout_step_latent_count,
                             total_latents=_preview_length,
                             ode_steps=args.preview_ode_steps,
                             ode_sampler=args.preview_ode_sampler,

@@ -384,7 +384,7 @@ def denoise_future_segment_unified(
     Unlike the encoder-decoder variant, history is reprocessed at every ODE
     step since the unified model has no separate encoding pass.
     """
-    batch, channels, ctx, height, width = history_latents.shape
+    batch, channels, _, height, width = history_latents.shape
     future = torch.randn(
         batch, channels, 1, height, width,
         device=history_latents.device, dtype=history_latents.dtype,
@@ -393,10 +393,10 @@ def denoise_future_segment_unified(
     def velocity_fn(current_future: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         model_input = torch.cat((history_latents, current_future), dim=2)
         with autocast_ctx():
-            velocity_cond = model(model_input, actions, t, ctx, action_cond_scale=1.0)
+            velocity_cond = model(model_input, actions, t, action_cond_scale=1.0)
             if math.isclose(float(action_cfg_scale), 1.0):
                 return velocity_cond
-            velocity_uncond = model(model_input, actions, t, ctx, action_cond_scale=0.0)
+            velocity_uncond = model(model_input, actions, t, action_cond_scale=0.0)
             return velocity_uncond + float(action_cfg_scale) * (
                 velocity_cond - velocity_uncond
             )
@@ -537,7 +537,7 @@ def evaluate(
             model_input = torch.cat((history, noisy_future), dim=2)
 
             with accelerator.autocast():
-                v_pred = raw_model(model_input, actions, t, context_latents)
+                v_pred = raw_model(model_input, actions, t)
 
             flow_losses.append(
                 compute_flow_loss(v_pred, v_target, loss_type=loss_type, huber_delta=huber_delta).item()
@@ -992,7 +992,6 @@ def main() -> None:
                             model_input,
                             actions,
                             t,
-                            args.context_latents,
                             action_cond_scale=action_cond_scale,
                         )
                         loss = compute_flow_loss(v_pred, v_target, loss_type=args.flow_loss, huber_delta=args.huber_delta)

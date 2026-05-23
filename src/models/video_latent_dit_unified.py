@@ -276,7 +276,6 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
         latents: Tensor,
         actions: Tensor,
         timesteps: Tensor,
-        context_latents: int,
         action_cond_scale: Tensor | float | None = None,
     ) -> Tensor:
         """Forward pass through the unified bidirectional DiT.
@@ -290,8 +289,6 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
             ``(B, T, action_frame_count)`` — grouped frame action indices for all ``T`` latent timesteps.
         timesteps:
             ``(B,)`` — diffusion timestep for the future portion.
-        context_latents:
-            Number of leading temporal positions that are clean history.
 
         Returns
         -------
@@ -304,16 +301,12 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
             raise ValueError(f"Expected actions (B, T, action_frame_count), got {tuple(actions.shape)}")
 
         batch, channels, total_latents, height, width = latents.shape
-        expected_total_latents = context_latents + 1
 
         if channels != self.latent_channels:
             raise ValueError(f"Expected {self.latent_channels} latent channels, got {channels}")
-        if context_latents < 1:
-            raise ValueError(f"context_latents must be >= 1, got {context_latents}")
-        if total_latents != expected_total_latents:
+        if total_latents < 2:
             raise ValueError(
-                "Unified DiT expects exactly one future latent per forward pass: "
-                f"got total_latents={total_latents}, context_latents={context_latents}"
+                f"Unified DiT expects at least one history latent and one future latent, got {total_latents}"
             )
         if actions.shape != (batch, total_latents, self.action_frame_count):
             raise ValueError(
@@ -381,4 +374,4 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
 
         # Reshape back and return only the future portion.
         pred = rearrange(pred, "b (h w t) c -> b c t h w", h=height, w=width, t=total_latents)
-        return pred[:, :, context_latents:context_latents + 1]
+        return pred[:, :, -1:]

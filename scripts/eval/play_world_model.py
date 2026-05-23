@@ -530,7 +530,6 @@ class WorldModelPlayer:
                 self.dit,
                 history_latents=self._latent_history,
                 actions=actions_t,
-                future_latents=1,
                 ode_steps=self.ode_steps,
                 ode_sampler=self.ode_sampler,
                 action_cfg_scale=self.action_cfg_scale,

@@ -42,7 +42,6 @@ class DummyCFGModel(torch.nn.Module):
         actions: torch.Tensor,
         timesteps: torch.Tensor,
         encoded_history: torch.Tensor,
-        context_latents: int,
         action_cond_scale: torch.Tensor | float | None = None,
     ) -> torch.Tensor:
         batch = noisy_future.shape[0]
@@ -72,7 +71,6 @@ def _run_segment(scale: float) -> torch.Tensor:
         model,
         history_latents=history,
         actions=actions,
-        future_latents=1,
         ode_steps=1,
         action_cfg_scale=scale,
     )
@@ -99,7 +97,6 @@ class DummyLinearFlowModel(torch.nn.Module):
         actions: torch.Tensor,
         timesteps: torch.Tensor,
         encoded_history: torch.Tensor,
-        context_latents: int,
         action_cond_scale: torch.Tensor | float | None = None,
     ) -> torch.Tensor:
         return noisy_future
@@ -117,7 +114,6 @@ def _run_linear_segment(*, ode_sampler: str, ode_steps: int) -> tuple[torch.Tens
         model,
         history_latents=history,
         actions=actions,
-        future_latents=1,
         ode_steps=ode_steps,
         ode_sampler=ode_sampler,
     )
