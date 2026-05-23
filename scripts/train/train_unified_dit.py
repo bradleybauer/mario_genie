@@ -34,7 +34,6 @@ from accelerate.utils import set_seed
 from PIL import Image
 from rich.console import Console
 from torch.nn import functional as F
-from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader
 
@@ -59,6 +58,8 @@ from src.models.video_latent_dit_unified import VideoLatentDiTUnified
 from src.path_utils import resolve_workspace_path
 from src.system_info import collect_system_info, print_system_info
 from src.training.trainer_common import (
+    add_optimizer_args,
+    build_optimizer,
     build_trainer_config,
     build_warmup_cosine_scheduler,
     configure_cuda_runtime,
@@ -140,6 +141,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, required=True)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
+    add_optimizer_args(parser)
     parser.add_argument("--warmup-steps", type=int, default=1000)
 
     parser.add_argument("--eval-samples", type=int, default=1)
@@ -802,7 +804,13 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Optimizer + scheduler
     # ------------------------------------------------------------------
-    optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    optimizer = build_optimizer(
+        model.parameters(),
+        optimizer_name=args.optimizer,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        betas=(0.9, 0.95),
+    )
 
     warmup_steps = max(args.warmup_steps, 0)
     lr_scheduler = build_warmup_cosine_scheduler(

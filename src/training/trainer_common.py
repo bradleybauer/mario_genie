@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.optim import Optimizer
+from torch.optim import AdamW, Optimizer
 from torch.optim.lr_scheduler import LambdaLR
 
 
@@ -51,6 +51,35 @@ def configure_cuda_runtime(
     torch.backends.cuda.matmul.allow_tf32 = enable_tf32
     torch.backends.cudnn.allow_tf32 = enable_tf32
     torch.backends.cudnn.benchmark = cudnn_benchmark
+
+
+def add_optimizer_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--optimizer",
+        type=str,
+        default="adamw",
+        choices=("adamw", "lion"),
+        help="Optimizer to use for trainable parameters.",
+    )
+
+
+def build_optimizer(
+    params,
+    *,
+    optimizer_name: str,
+    lr: float,
+    weight_decay: float = 0.01,
+    betas: tuple[float, float] = (0.9, 0.999),
+) -> Optimizer:
+    if optimizer_name == "adamw":
+        return AdamW(params, lr=lr, weight_decay=weight_decay, betas=betas)
+    if optimizer_name == "lion":
+        try:
+            from lion_pytorch import Lion
+        except ImportError as exc:
+            raise ImportError("--optimizer lion requires the lion-pytorch package to be installed.") from exc
+        return Lion(params, lr=lr, weight_decay=weight_decay, betas=betas)
+    raise ValueError(f"Unsupported optimizer: {optimizer_name}")
 
 
 def make_output_dir(

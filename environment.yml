@@ -180,6 +180,7 @@ dependencies:
       - kornia==0.8.2
       - kornia-rs==0.1.10
       - llvmlite==0.47.0
+      - lion-pytorch==0.2.4
       - loguru==0.7.3
       - lpips==0.1.4
       - lxml==6.0.2

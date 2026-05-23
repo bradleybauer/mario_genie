@@ -16,7 +16,6 @@ import torch
 import torch.nn.functional as F
 from accelerate import Accelerator
 from rich.console import Console
-from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -50,7 +49,9 @@ from src.training.palette_video_vae_training import (
 )
 from src.system_info import collect_system_info, print_system_info
 from src.training.trainer_common import (
+    add_optimizer_args,
     add_resume_scheduler_args,
+    build_optimizer,
     build_trainer_config,
     configure_resume_scheduler,
     configure_cuda_runtime,
@@ -156,6 +157,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--num-workers", type=int, default=min(os.cpu_count() or 1, 16))
     parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    add_optimizer_args(parser)
     parser.add_argument("--warmup-steps", type=int, default=2000, help="Linear warmup from 0 to --lr over this many steps (default: 2000)")
     parser.add_argument("--kl-weight", type=float, default=1e-3, help="Weight for KL divergence loss term.")
     parser.add_argument(
@@ -994,9 +997,19 @@ def main() -> None:
         ]
     if next_frame_predictor is not None:
         all_params += list(next_frame_predictor.parameters())
-    optimizer = AdamW(all_params, lr=args.lr)
+    optimizer = build_optimizer(
+        all_params,
+        optimizer_name=args.optimizer,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+    )
     if discriminator is not None:
-        discriminator_optimizer = AdamW(discriminator.parameters(), lr=args.gan_lr)
+        discriminator_optimizer = build_optimizer(
+            discriminator.parameters(),
+            optimizer_name=args.optimizer,
+            lr=args.gan_lr,
+            weight_decay=args.weight_decay,
+        )
     warmup_steps = max(int(args.warmup_steps), 0)
     scheduler_min_lr_scale = 0.25
 

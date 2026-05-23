@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -56,6 +57,20 @@ def _resolve_remote_source(worker, subdir: str | None) -> tuple[str, str]:
     raise FileNotFoundError(f"No remote results directory found on {worker.name}: {checked}")
 
 
+def _remote_has_downloadable_files(worker, remote_suffix: str, *, images_only: bool) -> bool:
+    remote_path = f"{worker.project_dir}/{remote_suffix}"
+    quoted_remote_path = shlex.quote(remote_path)
+    if images_only:
+        command = (
+            f"find {quoted_remote_path} -type f \\( -name '*.png' -o -name '*.json' \\) "
+            "-print -quit"
+        )
+    else:
+        command = f"find {quoted_remote_path} -type f -print -quit"
+    result = ssh(worker, command, check=False, capture=True)
+    return bool((result.stdout or "").strip())
+
+
 def main():
     args = parse_args()
 
@@ -69,13 +84,15 @@ def main():
 
     def fetch(worker):
         remote_suffix, local_base = _resolve_remote_source(worker, args.subdir)
+        if not _remote_has_downloadable_files(worker, remote_suffix, images_only=args.images):
+            return "no matching files"
         local_dst = local_base + "/"
-        os.makedirs(local_dst, exist_ok=True)
+        os.makedirs(Path(local_base).parent, exist_ok=True)
         rsync_from(
             worker,
             f"{worker.project_dir}/{remote_suffix}",
             local_dst,
-            extra_args=["--progress"] + rsync_extras,
+            extra_args=["--progress", "--prune-empty-dirs"] + rsync_extras,
         )
 
     print(f"Fetching results from {len(workers)} worker(s): {[w.name for w in workers]}")
