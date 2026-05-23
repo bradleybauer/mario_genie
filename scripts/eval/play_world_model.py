@@ -47,7 +47,7 @@ from src.path_utils import resolve_workspace_path
 from src.data.video_frames import CANONICAL_FRAME_HEIGHT, CANONICAL_FRAME_WIDTH
 
 from scripts.eval.play_nes import GamepadController, BUTTON_BITS
-from scripts.eval.play_raw_recording import draw_controller
+from scripts.eval.view_raw_recording import draw_controller
 
 # ---------------------------------------------------------------------------
 # Constants

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Play back a Mesen research recording (.avi + .npy) with RAM visualization.
+"""Play back a Mesen recording with RAM visualization.
 
 Plays the lossless AVI video with audio while displaying synchronized
 RAM/WRAM data from the companion .npy files.

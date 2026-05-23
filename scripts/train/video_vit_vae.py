@@ -11,7 +11,7 @@ project_root_str = str(PROJECT_ROOT)
 if project_root_str not in sys.path:
     sys.path.insert(0, project_root_str)
 
-from scripts.train import train_video_vae as trainer
+from scripts.train import video_vae as trainer
 from src.models.video_vit_vae import VideoViTVAE, _downsampled_spatial_size
 
 

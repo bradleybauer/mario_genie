@@ -22,6 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from numba import njit, prange
 
 import numpy as np
 from rich.console import Console
@@ -34,12 +35,12 @@ from rich.progress import (
     TimeElapsedColumn,
     TimeRemainingColumn,
 )
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.data.smb1_memory_map import SMB1_RAM_LABELS  # noqa: E402
+from src.data.raw_alignment import shift_array_to_next_frame  # noqa: E402
 
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 DEFAULT_OUT_DIR = PROJECT_ROOT / "data" / "normalized"
@@ -60,10 +61,18 @@ CROP_H = 224
 CROP_W = 224
 NES_W = 256
 NES_H = 240
+CROP_Y0 = (NES_H - CROP_H) // 2
+CROP_X0 = (NES_W - CROP_W) // 2
 
 # Audio normalization parameters (derived from dataset-wide spectrum analysis)
 AUDIO_SAMPLE_RATE = 24000  # Retains 98.5% of dataset spectral energy
 AUDIO_DTYPE = np.int16
+RGB_LUT_SIZE = 1 << 24
+RGB_LUT_SENTINEL = 255
+PALETTE_MAP_CHUNK_PIXELS = 4_000_000
+PALETTE_COUNT_BLOCK_PIXELS = 1_000_000
+BYTE_VALUE_COUNT = 256
+RAM_STATS_CHUNK_ROWS = 8192
 
 CONSOLE = Console()
 
@@ -75,6 +84,68 @@ _PASS2_PAL_REMAP: np.ndarray | None = None
 _PASS2_ACT_REMAP: np.ndarray | None = None
 _PASS2_KEPT_COLS: np.ndarray | None = None
 _PASS2_OUT_DIR: Path | None = None
+
+
+class SkipRecordingError(ValueError):
+    """Raised when one raw recording should be skipped but the run can continue."""
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def map_rgb_to_palette_indices_numba(
+    flat_rgb: np.ndarray,
+    lut: np.ndarray,
+    out: np.ndarray,
+) -> int:
+    unmatched_count = 0
+    for i in prange(flat_rgb.shape[0]):
+        key = (
+            (int(flat_rgb[i, 0]) << 16)
+            | (int(flat_rgb[i, 1]) << 8)
+            | int(flat_rgb[i, 2])
+        )
+        value = lut[key]
+        out[i] = value
+        if value == RGB_LUT_SENTINEL:
+            unmatched_count += 1
+    return unmatched_count
+
+
+@njit(cache=True, nogil=True)
+def compute_uint8_ram_stats_numba(
+    ram_values: np.ndarray,
+    seen_values: np.ndarray,
+    ram_min: np.ndarray,
+    ram_max: np.ndarray,
+) -> None:
+    n_rows, n_cols = ram_values.shape
+    for col in range(n_cols):
+        ram_min[col] = 255
+        ram_max[col] = 0
+
+    for row in range(n_rows):
+        for col in range(n_cols):
+            value = ram_values[row, col]
+            seen_values[col, value] = True
+            if value < ram_min[col]:
+                ram_min[col] = value
+            if value > ram_max[col]:
+                ram_max[col] = value
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def count_uint8_values_by_block_numba(
+    values: np.ndarray,
+    block_counts: np.ndarray,
+    block_size: int,
+) -> None:
+    n_values = block_counts.shape[1]
+    for block in prange(block_counts.shape[0]):
+        start = block * block_size
+        end = min(start + block_size, values.size)
+        for i in range(start, end):
+            value = values[i]
+            if value < n_values:
+                block_counts[block, value] += 1
 
 
 def parse_args() -> argparse.Namespace:
@@ -117,16 +188,22 @@ def load_palette(path: Path) -> np.ndarray:
     return np.fromfile(str(path), dtype=np.uint8).reshape(-1, 3)
 
 
+def rgb_key(r: int, g: int, b: int) -> int:
+    """Pack one RGB triplet into a 24-bit integer key."""
+    return (int(r) << 16) | (int(g) << 8) | int(b)
+
+
 def build_rgb_lut(palette: np.ndarray) -> np.ndarray:
-    """Build (256, 256, 256) → palette_index lookup table.
+    """Build a packed 24-bit RGB → palette_index lookup table.
 
     For duplicate RGB entries, the first palette index wins.
     Unmapped RGB values get 255 (sentinel).
     """
-    lut = np.full((256, 256, 256), 255, dtype=np.uint8)
+    lut = np.full(RGB_LUT_SIZE, RGB_LUT_SENTINEL, dtype=np.uint8)
     for i, (r, g, b) in enumerate(palette):
-        if lut[r, g, b] == 255:
-            lut[r, g, b] = i
+        key = rgb_key(r, g, b)
+        if lut[key] == RGB_LUT_SENTINEL:
+            lut[key] = i
     return lut
 
 
@@ -135,20 +212,21 @@ def decode_avi_and_audio(
     expected_frames: int,
     sample_rate: int = AUDIO_SAMPLE_RATE,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Decode video, audio, and fps from AVI.
+    """Decode cropped video, audio, and fps from AVI.
 
-    Returns (rgb_frames, audio_samples, fps).
+    Returns (cropped_rgb_frames, audio_samples, fps).
     """
     # Quick metadata read for fps
     fps = probe_fps(avi_path)
 
     video_cmd = [
-        "ffmpeg", "-threads", "1", "-i", str(avi_path),
+        "ffmpeg", "-threads", "32", "-i", str(avi_path),
+        "-vf", f"crop={CROP_W}:{CROP_H}:{CROP_X0}:{CROP_Y0}",
         "-f", "rawvideo", "-pix_fmt", "rgb24",
         "-v", "error", "-",
     ]
     audio_cmd = [
-        "ffmpeg", "-threads", "1", "-i", str(avi_path),
+        "ffmpeg", "-threads", "4", "-i", str(avi_path),
         "-vn", "-ac", "1",
         "-ar", str(sample_rate),
         "-f", "s16le", "-acodec", "pcm_s16le",
@@ -168,16 +246,20 @@ def decode_avi_and_audio(
 
     # Parse video
     raw = np.frombuffer(video_result.stdout, dtype=np.uint8)
-    frame_bytes = NES_H * NES_W * 3
+    frame_bytes = CROP_H * CROP_W * 3
     actual_frames = len(raw) // frame_bytes
-    if actual_frames < expected_frames:
-        raise ValueError(
-            f"AVI has {actual_frames} frames but expected {expected_frames} in {avi_path.name}"
+    if actual_frames <= 0:
+        raise SkipRecordingError(
+            f"AVI has no decodable frames but expected {expected_frames} in {avi_path.name}"
         )
-    if actual_frames != expected_frames:
-        print(f"    Note: AVI has {actual_frames} frames, trimming to {expected_frames}")
+    if actual_frames < expected_frames:
+        raise SkipRecordingError(
+            f"AVI has {actual_frames} frame(s), sidecars have {expected_frames} in {avi_path.name}"
+        )
+    if actual_frames > expected_frames:
+        CONSOLE.print(f"    Note: AVI has {actual_frames} frames, trimming video to {expected_frames}")
     raw = raw[: expected_frames * frame_bytes]
-    rgb = raw.reshape(expected_frames, NES_H, NES_W, 3)
+    rgb = raw.reshape(expected_frames, CROP_H, CROP_W, 3)
 
     # Parse audio
     audio = np.frombuffer(audio_result.stdout, dtype=AUDIO_DTYPE)
@@ -187,9 +269,7 @@ def decode_avi_and_audio(
 
 def center_crop(frames: np.ndarray) -> np.ndarray:
     """Center crop (N, 240, 256, 3) → (N, 224, 224, 3)."""
-    y0 = (NES_H - CROP_H) // 2
-    x0 = (NES_W - CROP_W) // 2
-    return frames[:, y0:y0 + CROP_H, x0:x0 + CROP_W]
+    return frames[:, CROP_Y0:CROP_Y0 + CROP_H, CROP_X0:CROP_X0 + CROP_W]
 
 
 def rgb_to_palette_indices(
@@ -203,21 +283,100 @@ def rgb_to_palette_indices(
     exactly (shouldn't happen with lossless video) falls back to
     nearest-neighbor and updates the LUT for future lookups.
     """
-    indices = lut[frames_rgb[..., 0], frames_rgb[..., 1], frames_rgb[..., 2]]
+    if frames_rgb.ndim != 4 or frames_rgb.shape[-1] != 3:
+        raise ValueError(f"Expected RGB frames with shape (N, H, W, 3), got {frames_rgb.shape}")
 
-    unmatched = indices == 255
-    if unmatched.any():
-        um_pixels = frames_rgb[unmatched]
+    flat_rgb = np.ascontiguousarray(frames_rgb).reshape(-1, 3)
+    flat_indices = np.empty(flat_rgb.shape[0], dtype=np.uint8)
+
+    unmatched_count = int(map_rgb_to_palette_indices_numba(flat_rgb, lut, flat_indices))
+
+    if unmatched_count:
+        unmatched_positions = np.flatnonzero(flat_indices == RGB_LUT_SENTINEL)
+        um_pixels = flat_rgb[unmatched_positions]
         unique_um = np.unique(um_pixels, axis=0)
         print(f"    Warning: {len(unique_um)} unmatched color(s), using nearest neighbor")
         pal16 = palette.astype(np.int16)
         for color in unique_um:
             dists = np.sum((pal16 - color.astype(np.int16)) ** 2, axis=1)
-            lut[color[0], color[1], color[2]] = np.argmin(dists)
-        indices = lut[frames_rgb[..., 0], frames_rgb[..., 1], frames_rgb[..., 2]]
+            lut[rgb_key(color[0], color[1], color[2])] = np.argmin(dists)
+        replacement_indices = np.empty(unmatched_positions.shape[0], dtype=np.uint8)
+        fill_palette_indices_numpy(um_pixels, lut, replacement_indices)
+        flat_indices[unmatched_positions] = replacement_indices
 
-    return indices
+    return flat_indices.reshape(frames_rgb.shape[:-1])
 
+
+def fill_palette_indices_numpy(
+    flat_rgb: np.ndarray,
+    lut: np.ndarray,
+    out: np.ndarray,
+) -> None:
+    """Fill palette indices for one flat RGB chunk using packed RGB keys."""
+    keys = (
+        (flat_rgb[:, 0].astype(np.uint32) << 16)
+        | (flat_rgb[:, 1].astype(np.uint32) << 8)
+        | flat_rgb[:, 2].astype(np.uint32)
+    )
+    out[:] = lut[keys]
+
+
+def compute_palette_counts(palette_indices: np.ndarray, num_colors: int) -> np.ndarray:
+    """Count uint8 palette indices using race-free per-block counters."""
+    if palette_indices.dtype != np.uint8:
+        return np.bincount(palette_indices.ravel(), minlength=num_colors)[:num_colors]
+
+    flat_indices = np.ravel(palette_indices)
+    n_blocks = max(1, (flat_indices.size + PALETTE_COUNT_BLOCK_PIXELS - 1) // PALETTE_COUNT_BLOCK_PIXELS)
+    block_counts = np.zeros((n_blocks, num_colors), dtype=np.int64)
+    count_uint8_values_by_block_numba(flat_indices, block_counts, PALETTE_COUNT_BLOCK_PIXELS)
+    return block_counts.sum(axis=0)
+
+
+def unique_byte_values(values: np.ndarray) -> np.ndarray:
+    """Return sorted unique byte values from an integer array."""
+    if values.size == 0:
+        return np.array([], dtype=np.uint8)
+    if np.issubdtype(values.dtype, np.integer):
+        min_value = int(values.min())
+        max_value = int(values.max())
+        if 0 <= min_value and max_value < BYTE_VALUE_COUNT:
+            counts = np.bincount(values.ravel(), minlength=BYTE_VALUE_COUNT)
+            return np.flatnonzero(counts).astype(np.uint8, copy=False)
+    return np.unique(values)
+
+
+def compute_ram_column_stats(ram_values: np.ndarray) -> tuple[np.ndarray, np.ndarray, list[list[int]]]:
+    """Compute per-column min, max, and sorted unique RAM byte values."""
+    if ram_values.ndim != 2:
+        raise ValueError(f"Expected RAM array with shape (N, C), got {ram_values.shape}")
+
+    if ram_values.dtype == np.uint8:
+        n_cols = ram_values.shape[1]
+        seen_values = np.zeros((n_cols, BYTE_VALUE_COUNT), dtype=np.bool_)
+        ram_min = np.empty(n_cols, dtype=np.uint8)
+        ram_max = np.empty(n_cols, dtype=np.uint8)
+        compute_uint8_ram_stats_numba(ram_values, seen_values, ram_min, ram_max)
+        unique_per_col = [np.flatnonzero(seen_values[col]).tolist() for col in range(n_cols)]
+        return ram_min, ram_max, unique_per_col
+
+    ram_min = ram_values.min(axis=0)
+    ram_max = ram_values.max(axis=0)
+    if (
+        np.issubdtype(ram_values.dtype, np.integer)
+        and int(ram_min.min()) >= 0
+        and int(ram_max.max()) < BYTE_VALUE_COUNT
+    ):
+        ram_byte_values = np.ascontiguousarray(ram_values, dtype=np.uint8)
+        n_cols = ram_byte_values.shape[1]
+        seen_values = np.zeros((n_cols, BYTE_VALUE_COUNT), dtype=np.bool_)
+        byte_ram_min = np.empty(n_cols, dtype=np.uint8)
+        byte_ram_max = np.empty(n_cols, dtype=np.uint8)
+        compute_uint8_ram_stats_numba(ram_byte_values, seen_values, byte_ram_min, byte_ram_max)
+        unique_per_col = [np.flatnonzero(seen_values[col]).tolist() for col in range(ram_values.shape[1])]
+    else:
+        unique_per_col = [np.unique(ram_values[:, col]).tolist() for col in range(ram_values.shape[1])]
+    return ram_min, ram_max, unique_per_col
 
 
 def frame_aligned_audio(
@@ -290,12 +449,91 @@ def validate_recording_lengths(base: Path, frame_numbers: np.ndarray, actions: n
         raise ValueError(f"Mismatched frame counts for {base.name}: {details}")
 
 
+def corrected_per_frame_array(base: Path, values: np.ndarray) -> np.ndarray:
+    """Return per-frame raw data aligned to the presented video frame."""
+    return shift_array_to_next_frame(values, first_row="duplicate")
+
+
+def corrected_stat_source(base: Path, values: np.ndarray) -> np.ndarray:
+    """Return values contributing to stats after normalization-time alignment.
+
+    Corrected Mesen recordings become [old[0], old[:-1]], which has the same
+    set of values as old[:-1] for non-empty arrays. Using this view avoids
+    copying large RAM arrays during pass 1.
+    """
+    if len(values) <= 1:
+        return values
+    return values[:-1]
+
+
+def corrected_selected_ram(base: Path, ram: np.ndarray, kept_cols: np.ndarray) -> np.ndarray:
+    """Select RAM columns and align them to the presented video frame."""
+    selected = ram[:, kept_cols]
+    return shift_array_to_next_frame(selected, first_row="duplicate")
+
+
+def update_corrected_column_hash(hasher: Any, values: np.ndarray) -> None:
+    """Update a hasher with one corrected per-frame column."""
+    if len(values) > 0:
+        hasher.update(np.ascontiguousarray(values[:1]).tobytes())
+    if len(values) > 1:
+        hasher.update(np.ascontiguousarray(values[:-1]).tobytes())
+
+
+class RecordingStageTimer:
+    """Track and print per-recording stage timings."""
+
+    def __init__(self, base: Path) -> None:
+        self.base = base
+        self.current_stage: str | None = None
+        self.stage_started_at: float | None = None
+        self.recording_started_at = time.perf_counter()
+
+    def start(self, stage: str) -> None:
+        self.current_stage = stage
+        self.stage_started_at = time.perf_counter()
+        CONSOLE.print(f"[{self.base.name}] {stage}")
+
+    def advance(self, stage: str) -> None:
+        self._print_stage_duration()
+        self.current_stage = stage
+        self.stage_started_at = time.perf_counter()
+        CONSOLE.print(f"[{self.base.name}] {stage}")
+
+    def finish(self, final_stage: str) -> None:
+        self._print_stage_duration()
+        total_elapsed = time.perf_counter() - self.recording_started_at
+        CONSOLE.print(f"[{self.base.name}] {final_stage} (total {total_elapsed:.2f}s)")
+
+    def skip(self, reason: str) -> None:
+        self._print_stage_duration()
+        total_elapsed = time.perf_counter() - self.recording_started_at
+        CONSOLE.print(f"[{self.base.name}] pass 1: skipped after {total_elapsed:.2f}s: {reason}")
+
+    def _print_stage_duration(self) -> None:
+        if self.current_stage is None or self.stage_started_at is None:
+            return
+        elapsed = time.perf_counter() - self.stage_started_at
+        CONSOLE.print(f"[{self.base.name}] {self.current_stage} done in {elapsed:.2f}s")
+
+
 def init_pass1_worker(palette: np.ndarray, tmpdir_str: str) -> None:
     """Initialize per-process state for the decode/statistics pass."""
     global _PASS1_PALETTE, _PASS1_LUT, _PASS1_TMPDIR
     _PASS1_PALETTE = palette
     _PASS1_LUT = build_rgb_lut(palette)
     _PASS1_TMPDIR = Path(tmpdir_str)
+
+
+def skipped_recording_result(index: int, base: Path, reason: str) -> dict[str, Any]:
+    """Build a pass-1 result for a recording that should be excluded."""
+    return {
+        "index": index,
+        "name": base.name,
+        "base_str": str(base),
+        "skipped": True,
+        "skip_reason": reason,
+    }
 
 
 def process_recording_pass1(task: tuple[int, str]) -> dict[str, Any]:
@@ -305,26 +543,44 @@ def process_recording_pass1(task: tuple[int, str]) -> dict[str, Any]:
 
     index, base_str = task
     base = Path(base_str)
+    stage_timer = RecordingStageTimer(base)
+    stage_timer.start("pass 1: loading frame/action/RAM sidecars")
     frame_numbers = np.load(str(base) + ".frames.npy")
     actions = np.load(str(base) + ".input.npy")
     ram = np.load(str(base) + ".ram.npy")
-    validate_recording_lengths(base, frame_numbers, actions, ram)
+    try:
+        validate_recording_lengths(base, frame_numbers, actions, ram)
+    except ValueError as exc:
+        reason = str(exc)
+        stage_timer.skip(reason)
+        return skipped_recording_result(index, base, reason)
 
     frame_count = len(frame_numbers)
     avi = Path(str(base) + ".avi")
-    rgb, raw_audio, fps = decode_avi_and_audio(avi, frame_count)
-    cropped = center_crop(rgb)
+    stage_timer.advance(f"pass 1: decoding cropped AVI/audio ({frame_count:,} frames)")
+    try:
+        rgb, raw_audio, fps = decode_avi_and_audio(avi, frame_count)
+    except SkipRecordingError as exc:
+        reason = str(exc)
+        stage_timer.skip(reason)
+        return skipped_recording_result(index, base, reason)
+    stat_actions = corrected_stat_source(base, actions)
+    stat_ram = corrected_stat_source(base, ram)
+    stage_timer.advance("pass 1: mapping RGB frames to palette indices")
+    pal_idx = rgb_to_palette_indices(rgb, _PASS1_LUT, _PASS1_PALETTE)
     del rgb
-    pal_idx = rgb_to_palette_indices(cropped, _PASS1_LUT, _PASS1_PALETTE)
-    del cropped
 
-    palette_counts = np.bincount(pal_idx.ravel(), minlength=len(_PASS1_PALETTE))[: len(_PASS1_PALETTE)]
-    ram_min = ram.min(axis=0)
-    ram_max = ram.max(axis=0)
-    ram_unique_per_col = [np.unique(ram[:, c]).tolist() for c in range(ram.shape[1])]
+    stage_timer.advance("pass 1: computing palette statistics")
+    palette_counts = compute_palette_counts(pal_idx, len(_PASS1_PALETTE))
+    stage_timer.advance("pass 1: computing action statistics")
+    used_actions = unique_byte_values(stat_actions)
+    stage_timer.advance("pass 1: computing RAM statistics")
+    ram_min, ram_max, ram_unique_per_col = compute_ram_column_stats(stat_ram)
+    stage_timer.advance("pass 1: aligning audio to video frames")
     audio_out, audio_lengths = frame_aligned_audio(raw_audio, frame_count, fps)
     del raw_audio
 
+    stage_timer.advance("pass 1: writing temporary palette/audio caches")
     pal_path = _PASS1_TMPDIR / f"{index}_pal.npy"
     audio_path = _PASS1_TMPDIR / f"{index}_audio.npy"
     audio_len_path = _PASS1_TMPDIR / f"{index}_audio_len.npy"
@@ -332,14 +588,18 @@ def process_recording_pass1(task: tuple[int, str]) -> dict[str, Any]:
     np.save(str(audio_path), audio_out)
     np.save(str(audio_len_path), audio_lengths)
 
-    return {
+    stage_timer.advance("pass 1: finalizing result metadata")
+    used_palette = np.flatnonzero(palette_counts)
+    result = {
         "index": index,
         "name": base.name,
+        "base_str": base_str,
+        "skipped": False,
         "frame_count": frame_count,
         "fps": float(fps),
         "palette_counts": palette_counts,
-        "used_palette": np.unique(pal_idx),
-        "used_actions": np.unique(actions),
+        "used_palette": used_palette,
+        "used_actions": used_actions,
         "ram_min": ram_min,
         "ram_max": ram_max,
         "ram_unique_per_col": ram_unique_per_col,
@@ -347,6 +607,8 @@ def process_recording_pass1(task: tuple[int, str]) -> dict[str, Any]:
         "audio_path": str(audio_path),
         "audio_lengths_path": str(audio_len_path),
     }
+    stage_timer.finish("pass 1: done")
+    return result
 
 
 def init_pass2_worker(
@@ -370,6 +632,8 @@ def process_recording_pass2(task: tuple[int, str, dict[str, Any]]) -> dict[str, 
 
     index, base_str, cache_entry = task
     base = Path(base_str)
+    stage_timer = RecordingStageTimer(base)
+    stage_timer.start("pass 2: loading raw sidecars and cached arrays")
     actions = np.load(str(base) + ".input.npy")
     ram = np.load(str(base) + ".ram.npy")
 
@@ -381,11 +645,13 @@ def process_recording_pass2(task: tuple[int, str, dict[str, Any]]) -> dict[str, 
     audio_out = np.load(str(audio_path))
     audio_lengths = np.load(str(audio_lengths_path))
 
+    stage_timer.advance("pass 2: remapping frames/actions/RAM")
     frames_out = _PASS2_PAL_REMAP[pal_idx].astype(np.uint8, copy=False)
-    actions_out = _PASS2_ACT_REMAP[actions]
-    ram_out = ram[:, _PASS2_KEPT_COLS]
+    actions_out = _PASS2_ACT_REMAP[corrected_per_frame_array(base, actions)]
+    ram_out = corrected_selected_ram(base, ram, _PASS2_KEPT_COLS)
 
     out_path = _PASS2_OUT_DIR / (base.name + ".npz")
+    stage_timer.advance("pass 2: writing compressed normalized file")
     np.savez_compressed(
         str(out_path),
         frames=frames_out,
@@ -400,8 +666,8 @@ def process_recording_pass2(task: tuple[int, str, dict[str, Any]]) -> dict[str, 
     pal_path.unlink(missing_ok=True)
     audio_path.unlink(missing_ok=True)
     audio_lengths_path.unlink(missing_ok=True)
-
-    return {
+    stage_timer.advance("pass 2: finalizing result metadata")
+    result = {
         "index": index,
         "name": base.name,
         "frames_shape": tuple(int(v) for v in frames_out.shape),
@@ -409,6 +675,8 @@ def process_recording_pass2(task: tuple[int, str, dict[str, Any]]) -> dict[str, 
         "ram_shape": tuple(int(v) for v in ram_out.shape),
         "audio_shape": tuple(int(v) for v in audio_out.shape),
     }
+    stage_timer.finish("pass 2: done")
+    return result
 
 
 def run_tasks(
@@ -433,11 +701,20 @@ def run_tasks(
         if initializer is not None:
             initializer(*initargs)
         for task in tasks:
+            task_started_at = time.perf_counter()
             result = fn(task)
+            task_returned_at = time.perf_counter()
             results[result["index"]] = result
             completed += 1
             elapsed = max(time.time() - start_time, 1e-9)
             progress.update(task_id, advance=1, rate=completed / elapsed)
+            bookkeeping_elapsed = time.perf_counter() - task_returned_at
+            task_elapsed = task_returned_at - task_started_at
+            CONSOLE.print(
+                f"{description}: recorded result for {result['name']} "
+                f"({completed}/{len(tasks)}) in {task_elapsed:.2f}s; "
+                f"runner bookkeeping {bookkeeping_elapsed:.3f}s"
+            )
 
     return [result for result in results if result is not None]
 
@@ -461,7 +738,7 @@ def deduplicate_vary_together(
         ram = np.load(str(base) + ".ram.npy", mmap_mode="r")
         kept = np.ascontiguousarray(ram[:, kept_cols])
         for i in range(n_cols):
-            hashers[i].update(np.ascontiguousarray(kept[:, i]).tobytes())
+            update_corrected_column_hash(hashers[i], kept[:, i])
 
     buckets: dict[bytes, list[int]] = {}
     for i, h in enumerate(hashers):
@@ -542,6 +819,7 @@ def main():
         sys.exit(1)
 
     CONSOLE.print("Using sequential processing")
+    CONSOLE.print("Raw alignment: correcting Mesen end-of-frame input/RAM shift during normalization")
 
     # ── Pass 1: decode each AVI once, collect stats, cache to temp ──
     tmpdir = Path(tempfile.mkdtemp(prefix="normalize_"))
@@ -564,7 +842,16 @@ def main():
             initargs=(palette, str(tmpdir)),
         )
 
-        for result in pass1_results:
+        skipped_results = [result for result in pass1_results if result.get("skipped")]
+        if skipped_results:
+            CONSOLE.print(f"Skipped {len(skipped_results)} recording(s):")
+            for result in skipped_results:
+                CONSOLE.print(f"  {result['name']}: {result['skip_reason']}")
+
+        valid_pass1_results = [result for result in pass1_results if not result.get("skipped")]
+        valid_bases = [bases[result["index"]] for result in valid_pass1_results]
+
+        for result in valid_pass1_results:
             palette_counts_full += np.asarray(result["palette_counts"], dtype=np.int64)
             used_pal.update(int(v) for v in np.asarray(result["used_palette"]).tolist())
             used_act.update(int(v) for v in np.asarray(result["used_actions"]).tolist())
@@ -622,7 +909,7 @@ def main():
         CONSOLE.print(
             f"RAM:     {len(kept_cols)} / {ram_min.shape[0]} non-constant addresses ({excluded_label})"
         )
-        kept_cols = deduplicate_vary_together(bases, kept_cols)
+        kept_cols = deduplicate_vary_together(valid_bases, kept_cols)
         CONSOLE.print(f"RAM:     {len(kept_cols)} address(es) kept after vary-together dedup")
 
         # ── Write JSON mapping files ─────────────────────────────────────
@@ -664,7 +951,7 @@ def main():
         # ── Pass 2: load cached data, remap, and save (no ffmpeg) ────────
         CONSOLE.print("Pass 2: remapping arrays and writing compressed .npz files ...")
         pass2_results = run_tasks(
-            [(i, str(base), cache_meta[i]) for i, base in enumerate(bases)],
+            [(result["index"], result["base_str"], cache_meta[result["index"]]) for result in valid_pass1_results],
             description="Pass 2: saving normalized files",
             fn=process_recording_pass2,
             initializer=init_pass2_worker,

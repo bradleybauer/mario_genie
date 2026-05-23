@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Play NES through a live Video VAE reconstruction.
+"""Play NESpy through a live Video VAE reconstruction.
 
 Usage examples:
     python scripts/play_video_vae.py --checkpoint checkpoints/run/video_vae_best.pt
