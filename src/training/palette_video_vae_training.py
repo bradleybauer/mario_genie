@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader
 
 from src.models.auxiliary_heads import temporal_smoothness_loss
 from src.training.losses import (
+    apply_binary_mask_loss_weight,
     focal_cross_entropy,
     temporal_change_weight,
     vae_kl_loss,
@@ -118,6 +119,7 @@ def evaluate_video_vae(
     onehot_dtype: torch.dtype = torch.float32,
     focal_gamma: float = 0.0,
     temporal_change_boost: float = 0.0,
+    sprite_mask_loss_weight: float = 1.0,
     next_frame_predictor: torch.nn.Module | None = None,
     next_frame_weight: float = 0.0,
     temporal_smooth_weight: float = 0.0,
@@ -163,6 +165,14 @@ def evaluate_video_vae(
             pixel_weight = None
             if temporal_change_boost > 0:
                 pixel_weight = temporal_change_weight(frames, boost=temporal_change_boost)
+            if sprite_mask_loss_weight != 1.0:
+                sprite_mask = batch.get("sprite_mask")
+                if sprite_mask is not None:
+                    pixel_weight = apply_binary_mask_loss_weight(
+                        pixel_weight,
+                        sprite_mask.to(device, non_blocking=True),
+                        weight=sprite_mask_loss_weight,
+                    )
 
             recon_loss = focal_cross_entropy(
                 recon_logits,

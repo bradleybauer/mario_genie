@@ -22,6 +22,12 @@ from torch.utils.data import Dataset
 
 from src.config import AUDIO_SAMPLE_RATE
 from src.data.dataset_index import load_index
+from src.data.oam_sprite_mask import (
+    NES_SCREEN_HEIGHT,
+    NES_SCREEN_WIDTH,
+    align_nes_mask_to_normalized_frame,
+    resize_mask_nearest,
+)
 from src.data.video_frames import resize_palette_frames, validate_frame_size
 from src.system_info import get_available_memory, get_effective_cpu_count
 
@@ -255,6 +261,7 @@ class NormalizedSequenceDataset(Dataset):
         include_audio: bool = False,
         include_actions: bool = False,
         include_ram: bool = False,
+        include_sprite_masks: bool = False,
         stride: int = 1,
         subset_n: int = 0,
         seed: int = 42,
@@ -278,10 +285,12 @@ class NormalizedSequenceDataset(Dataset):
         self.include_audio = include_audio
         self.include_actions = include_actions
         self.include_ram = include_ram
+        self.include_sprite_masks = include_sprite_masks
         self.stride = stride
         self.data_files = sorted(self.data_dir.glob("*.npz"))
         self.samples: list[tuple[int, int]] = []
         self._npz_cache: dict[int, np.lib.npyio.NpzFile] = {}
+        self._sprite_mask_cache: dict[int, np.ndarray | None] = {}
         self.frames_by_file: list[np.ndarray] | None = None
         self.actions_by_file: list[np.ndarray] | None = None
         self.audio_by_file: list[np.ndarray] | None = None
@@ -789,6 +798,38 @@ class NormalizedSequenceDataset(Dataset):
             self._npz_cache[file_idx] = np.load(self.data_files[file_idx], mmap_mode="r")
         return self._npz_cache[file_idx]
 
+    def _sprite_mask_sidecar_path(self, file_idx: int) -> Path:
+        path = self.data_files[file_idx]
+        return path.parent / f"{path.stem}.sprite_mask.npy"
+
+    def _get_sprite_mask_array(self, file_idx: int) -> np.ndarray | None:
+        if file_idx in self._sprite_mask_cache:
+            return self._sprite_mask_cache[file_idx]
+
+        sidecar_path = self._sprite_mask_sidecar_path(file_idx)
+        if sidecar_path.is_file():
+            mask = np.load(sidecar_path, mmap_mode="r")
+        else:
+            npz = self._get_npz(file_idx)
+            mask = npz["sprite_mask"] if "sprite_mask" in npz.files else None
+        self._sprite_mask_cache[file_idx] = mask
+        return mask
+
+    def _align_sprite_masks(self, masks: np.ndarray, target_shape: tuple[int, int]) -> np.ndarray:
+        mask_values = np.asarray(masks, dtype=bool)
+        if mask_values.ndim != 3:
+            raise ValueError(f"Expected sprite mask shape (T, H, W), got {mask_values.shape}")
+        if mask_values.shape[-2:] == target_shape:
+            return np.ascontiguousarray(mask_values)
+        if mask_values.shape[-2:] == (NES_SCREEN_HEIGHT, NES_SCREEN_WIDTH):
+            aligned = [
+                align_nes_mask_to_normalized_frame(frame_mask, target_shape)
+                for frame_mask in mask_values
+            ]
+            return np.ascontiguousarray(np.stack(aligned, axis=0))
+        resized = [resize_mask_nearest(frame_mask, target_shape) for frame_mask in mask_values]
+        return np.ascontiguousarray(np.stack(resized, axis=0))
+
     def __getitem__(self, idx: int) -> dict[str, Any]:
         file_idx, start_idx = self.samples[idx]
         end_idx = start_idx + self.clip_frames
@@ -863,5 +904,27 @@ class NormalizedSequenceDataset(Dataset):
                     npz = self._get_npz(file_idx)
                 ram = np.asarray(npz["ram"][start_idx:end_idx])
             sample["ram"] = torch.from_numpy(np.asarray(ram).copy())
+
+        if self.include_sprite_masks:
+            if self.frame_height is not None and self.frame_width is not None:
+                target_shape = (self.frame_height, self.frame_width)
+            elif "frames" in sample:
+                target_shape = tuple(int(dim) for dim in sample["frames"].shape[-2:])
+            else:
+                raise RuntimeError("include_sprite_masks requires frame shape metadata")
+
+            mask_array = self._get_sprite_mask_array(file_idx)
+            if mask_array is None:
+                sprite_mask = np.zeros((self.clip_frames, *target_shape), dtype=bool)
+            else:
+                if mask_array.ndim != 3:
+                    raise ValueError(f"Expected sprite mask shape (T, H, W), got {mask_array.shape}")
+                if end_idx > int(mask_array.shape[0]):
+                    raise ValueError(
+                        f"{self._sprite_mask_sidecar_path(file_idx).name} has {mask_array.shape[0]} frames, "
+                        f"but sample needs frames [{start_idx}, {end_idx})"
+                    )
+                sprite_mask = self._align_sprite_masks(mask_array[start_idx:end_idx], target_shape)
+            sample["sprite_mask"] = torch.from_numpy(np.asarray(sprite_mask, dtype=np.bool_).copy())
 
         return sample

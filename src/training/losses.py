@@ -115,6 +115,29 @@ def focal_cross_entropy(
     return loss.mean()
 
 
+def apply_binary_mask_loss_weight(
+    pixel_weight: Tensor | None,
+    mask: Tensor | None,
+    *,
+    weight: float,
+) -> Tensor | None:
+    """Multiply an optional per-pixel loss weight by a binary mask multiplier."""
+    if mask is None or weight == 1.0:
+        return pixel_weight
+    if weight <= 0.0:
+        raise ValueError("weight must be > 0")
+
+    if pixel_weight is None:
+        mask_float = mask.to(dtype=torch.float32)
+        return 1.0 + (float(weight) - 1.0) * mask_float
+
+    mask_weight = 1.0 + (float(weight) - 1.0) * mask.to(
+        device=pixel_weight.device,
+        dtype=pixel_weight.dtype,
+    )
+    return pixel_weight * mask_weight
+
+
 def temporal_change_weight(
     targets: Tensor,
     boost: float = 1.0,

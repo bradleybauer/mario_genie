@@ -27,6 +27,7 @@ from src.models.gan_discriminator import build_palette_discriminator, count_trai
 from src.data.video_frames import SUPPORTED_FRAME_SIZES
 from src.training.gan_training import LeCAMEMA, hinge_discriminator_loss, hinge_generator_loss, set_requires_grad
 from src.training.losses import (
+    apply_binary_mask_loss_weight,
     focal_cross_entropy,
     temporal_change_weight,
     vae_kl_loss,
@@ -139,7 +140,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--data-dir", type=str, default="data/normalized")
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default=None)
-    parser.add_argument("--clip-frames", type=int, default=256)
+    parser.add_argument("--clip-frames", type=int, default=64)
     parser.add_argument(
         "--frame-size",
         type=int,
@@ -156,10 +157,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--num-workers", type=int, default=min(os.cpu_count() or 1, 16))
     parser.add_argument("--lr", type=float, default=2e-4)
-    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--weight-decay", type=float, default=0.0005)
     add_optimizer_args(parser)
     parser.add_argument("--warmup-steps", type=int, default=2000, help="Linear warmup from 0 to --lr over this many steps (default: 2000)")
-    parser.add_argument("--kl-weight", type=float, default=1e-3, help="Weight for KL divergence loss term.")
+    parser.add_argument("--kl-weight", type=float, default=1/(224**2), help="Weight for KL divergence loss term.")
     parser.add_argument(
         "--kl-free-bits",
         type=float,
@@ -192,12 +193,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-interval", type=int, default=1000)
     parser.add_argument("--checkpoint-interval", type=int, default=1000)
     parser.add_argument("--max-grad-norm", type=float, default=1.0, help="Gradient clipping norm. Set <= 0 to disable clipping.")
-    parser.add_argument("--base-channels", type=int, default=24)
+    parser.add_argument("--base-channels", type=int, default=32)
     parser.add_argument("--latent-channels", type=int, default=32)
     parser.add_argument(
         "--dropout",
         type=float,
-        default=0.005,
+        default=0.0,
         help="Dropout probability used in model residual blocks.",
     )
     parser.add_argument(
@@ -235,13 +236,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--temporal-change-boost",
         type=float,
-        default=.1,
+        default=1,
         help="Additive weight boost for pixels that changed from the previous frame (0=disabled).",
+    )
+    parser.add_argument(
+        "--sprite-mask-loss-weight",
+        type=float,
+        default=5.0,
+        help="Reconstruction loss multiplier for pixels marked by a sprite_mask sidecar (1=disabled).",
     )
     parser.add_argument(
         "--palette-aug-sample-prob",
         type=float,
-        default=0.3,
+        default=0.0,
         help="Per-sample probability of applying any palette augmentation at all.",
     )
     parser.add_argument(
@@ -326,13 +333,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--next-frame-weight",
         type=float,
-        default=0.0,
+        default=1/(224**2),
         help="Weight for next-frame latent prediction loss (0=disabled).",
     )
     parser.add_argument(
         "--temporal-smooth-weight",
         type=float,
-        default=0.01,
+        default=1/(224**2),
         help="Weight for temporal smoothness loss (0=disabled).",
     )
     parser.add_argument("--num-actions", type=int, default=42, help="Number of discrete actions for next-frame predictor embedding.")
@@ -368,7 +375,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
 
     parser.add_argument("--resume-from", type=str, default=None)
-    add_resume_scheduler_args(parser, default_tail_final_lr_scale=0.25)
+    add_resume_scheduler_args(parser, default_tail_final_lr_scale=0.1)
     add_model_specific_args(parser)
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     args = parser.parse_args(raw_argv)
@@ -394,6 +401,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--predictive-max-drop-ratio must be in [0, 1]")
     if args.predictive_start_step < 0:
         parser.error("--predictive-start-step must be >= 0")
+    if args.sprite_mask_loss_weight <= 0.0:
+        parser.error("--sprite-mask-loss-weight must be > 0")
     if not (0.0 <= args.gan_label_smoothing < 1.0):
         parser.error("--gan-label-smoothing must be in [0, 1)")
     validate_model_specific_args(parser, args)
@@ -753,6 +762,7 @@ def main() -> None:
 
     eval_batch_size = args.eval_batch_size or args.batch_size
     use_aux_actions = args.next_frame_weight > 0
+    use_sprite_masks = args.sprite_mask_loss_weight != 1.0
     aux_loss_terms_enabled = any(
         weight > 0
         for weight in (
@@ -799,6 +809,7 @@ def main() -> None:
                 clip_frames=args.clip_frames,
                 frame_size=frame_size,
                 include_actions=use_aux_actions,
+                include_sprite_masks=use_sprite_masks,
                 num_workers=args.num_workers,
                 system_info=system_info,
             )
@@ -879,6 +890,12 @@ def main() -> None:
         console.print(f"[palette] Loaded {num_colors} colours from {palette_path}")
     if args.temporal_change_boost > 0 and is_main_process:
         console.print(f"[temporal-change] Boost={args.temporal_change_boost:.2f}")
+    if use_sprite_masks and is_main_process:
+        sidecar_count = len(list(Path(args.data_dir).glob("*.sprite_mask.npy")))
+        console.print(
+            f"[sprite-mask] Reconstruction loss multiplier={args.sprite_mask_loss_weight:.3f}; "
+            f"found {sidecar_count} .sprite_mask.npy sidecar(s). Missing masks use weight 1."
+        )
     palette_aug_probs = None
     if args.palette_aug_sample_prob > 0.0 and args.palette_aug_prob > 0.0:
         palette_aug_probs = load_palette_probabilities(
@@ -936,6 +953,7 @@ def main() -> None:
             num_actions=args.num_actions,
             action_embed_dim=args.action_embed_dim,
             hidden_dim=args.next_frame_hidden_dim,
+            action_temporal_stride=2 if args.temporal_downsample == 1 else 1,
         ).to(device)
         if is_main_process:
             nfp_params = sum(p.numel() for p in next_frame_predictor.parameters())
@@ -1010,7 +1028,7 @@ def main() -> None:
             weight_decay=args.weight_decay,
         )
     warmup_steps = max(int(args.warmup_steps), 0)
-    scheduler_min_lr_scale = 0.25
+    scheduler_min_lr_scale = 0.1
 
     best_eval = float("inf")
     metrics: list[dict[str, float]] = []
@@ -1240,6 +1258,14 @@ def main() -> None:
                     pixel_weight = None
                     if args.temporal_change_boost > 0:
                         pixel_weight = temporal_change_weight(target_frames, boost=args.temporal_change_boost)
+                    if use_sprite_masks:
+                        sprite_mask = batch.get("sprite_mask")
+                        if sprite_mask is not None:
+                            pixel_weight = apply_binary_mask_loss_weight(
+                                pixel_weight,
+                                sprite_mask.to(device, non_blocking=True),
+                                weight=args.sprite_mask_loss_weight,
+                            )
 
                     # Upcast to float32 for numerically stable loss computation.
                     recon_loss = focal_cross_entropy(
@@ -1436,6 +1462,8 @@ def main() -> None:
                 train_row.update(gpu_stats(device))
                 if bytes_per_sample is not None:
                     train_row["throughput_mb_per_sec"] = round((samples_per_second * bytes_per_sample) / 2**20, 1)
+                if use_sprite_masks:
+                    train_row["sprite_mask_loss_weight"] = float(args.sprite_mask_loss_weight)
                 if predictive_active:
                     train_row["predictive_reconstruction"] = 1.0
                     train_row["predictive_observed_frames"] = predictive_observed_frames
@@ -1511,6 +1539,7 @@ def main() -> None:
                         onehot_dtype=onehot_dtype,
                         focal_gamma=args.focal_gamma,
                         temporal_change_boost=args.temporal_change_boost,
+                        sprite_mask_loss_weight=args.sprite_mask_loss_weight,
                         next_frame_predictor=next_frame_predictor,
                         next_frame_weight=effective_next_frame_weight,
                         temporal_smooth_weight=effective_temporal_smooth_weight,
@@ -1538,6 +1567,8 @@ def main() -> None:
                             eval_metrics["effective_next_frame_weight"] = effective_next_frame_weight
                         if args.temporal_smooth_weight > 0:
                             eval_metrics["effective_temporal_smooth_weight"] = effective_temporal_smooth_weight
+                        if use_sprite_masks:
+                            eval_metrics["sprite_mask_loss_weight"] = float(args.sprite_mask_loss_weight)
                         metrics.append(eval_metrics)
                         save_metrics_json(output_dir / "metrics.json", metrics)
 

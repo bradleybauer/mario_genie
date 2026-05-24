@@ -34,6 +34,10 @@ from src.data.ram_viz import (  # noqa: E402
     RAMGridRenderer,
     draw_ram_region_labels,
 )
+from src.data.oam_sprite_mask import (  # noqa: E402
+    align_nes_mask_to_normalized_frame,
+    resize_mask_nearest,
+)
 
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data" / "normalized"
 DEFAULT_SCALE = 3
@@ -53,6 +57,8 @@ class NormalizedRecording:
     frames: np.ndarray
     actions: np.ndarray | None
     ram: np.ndarray | None
+    sprite_mask: np.ndarray | None
+    sprite_mask_path: Path | None
     audio: np.ndarray | None
     audio_lengths: np.ndarray | None
     audio_sample_rate: int
@@ -119,6 +125,17 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable normalized audio playback.",
     )
+    parser.add_argument(
+        "--no-sprite-mask",
+        action="store_true",
+        help="Disable sprite mask overlay when a .sprite_mask.npy sidecar is present.",
+    )
+    parser.add_argument(
+        "--sprite-mask-alpha",
+        type=float,
+        default=0.45,
+        help="Sprite mask overlay opacity in [0, 1] (default: 0.45).",
+    )
     args = parser.parse_args()
     if args.scale < 1:
         raise SystemExit("--scale must be at least 1")
@@ -128,6 +145,8 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit("--fps must be positive")
     if args.start_frame < 0:
         raise SystemExit("--start-frame must be non-negative")
+    if not 0 <= args.sprite_mask_alpha <= 1:
+        raise SystemExit("--sprite-mask-alpha must be in [0, 1]")
     return args
 
 
@@ -161,6 +180,10 @@ def load_kept_ram_addresses(data_dir: Path) -> np.ndarray | None:
         return None
     addresses = [int(address, 16) if isinstance(address, str) else int(address) for address in ram_info["kept_addresses"]]
     return np.asarray(addresses, dtype=np.int64)
+
+
+def sprite_mask_sidecar_path(recording_path: Path) -> Path:
+    return recording_path.parent / f"{recording_path.stem}.sprite_mask.npy"
 
 
 def choose_recording(data_dir: Path, recording_name: str | None, random_choice: bool) -> Path:
@@ -232,10 +255,17 @@ def load_recording(
         frames = np.asarray(data["frames"], dtype=np.uint8)
         actions = np.asarray(data["actions"], dtype=np.uint8) if "actions" in data.files else None
         ram = np.asarray(data["ram"], dtype=np.uint8) if "ram" in data.files else None
+        sprite_mask = np.asarray(data["sprite_mask"], dtype=bool) if "sprite_mask" in data.files else None
+        sprite_mask_path = recording_path if sprite_mask is not None else None
         audio = np.asarray(data["audio"], dtype=np.int16) if "audio" in data.files else None
         audio_lengths = np.asarray(data["audio_lengths"], dtype=np.int64) if "audio_lengths" in data.files else None
         audio_sample_rate = int(np.asarray(data["audio_sample_rate"]).item()) if "audio_sample_rate" in data.files else 24000
         video_fps = float(np.asarray(data["video_fps"]).item()) if "video_fps" in data.files else DEFAULT_FPS
+
+    sidecar_path = sprite_mask_sidecar_path(recording_path)
+    if sprite_mask is None and sidecar_path.is_file():
+        sprite_mask = np.load(sidecar_path, mmap_mode="r")
+        sprite_mask_path = sidecar_path
 
     if frames.ndim != 3:
         raise ValueError(f"Expected frames shape (T, H, W), got {frames.shape}")
@@ -251,6 +281,14 @@ def load_recording(
                 f"{recording_path.name} has {frame_count} frames but {len(array_value)} {array_name} rows"
             )
 
+    if sprite_mask is not None:
+        if sprite_mask.ndim != 3:
+            raise ValueError(f"Expected sprite mask shape (T, H, W), got {sprite_mask.shape}")
+        if len(sprite_mask) != frame_count:
+            raise ValueError(
+                f"{recording_path.name} has {frame_count} frames but {len(sprite_mask)} sprite mask rows"
+            )
+
     if ram is not None and kept_ram_addresses is not None and ram.ndim == 2:
         if ram.shape[1] != len(kept_ram_addresses):
             raise ValueError(
@@ -263,6 +301,8 @@ def load_recording(
         frames=frames,
         actions=actions,
         ram=ram,
+        sprite_mask=sprite_mask,
+        sprite_mask_path=sprite_mask_path,
         audio=audio,
         audio_lengths=audio_lengths,
         audio_sample_rate=audio_sample_rate,
@@ -400,6 +440,35 @@ def reconstruct_full_ram(
     return full_ram
 
 
+def align_sprite_mask_to_frame(mask: np.ndarray, target_shape: tuple[int, int]) -> np.ndarray:
+    mask_values = np.asarray(mask, dtype=bool)
+    if mask_values.shape == target_shape:
+        return mask_values
+    try:
+        return align_nes_mask_to_normalized_frame(mask_values, target_shape)
+    except ValueError:
+        return resize_mask_nearest(mask_values, target_shape)
+
+
+def sprite_mask_for_frame(
+    recording: NormalizedRecording,
+    frame_index: int,
+    target_shape: tuple[int, int],
+) -> np.ndarray | None:
+    if recording.sprite_mask is None:
+        return None
+    return align_sprite_mask_to_frame(recording.sprite_mask[frame_index], target_shape)
+
+
+def apply_sprite_mask_overlay(rgb: np.ndarray, mask: np.ndarray, alpha: float) -> np.ndarray:
+    if alpha <= 0 or not np.any(mask):
+        return rgb
+    overlay = rgb.astype(np.float32).copy()
+    sprite_color = np.array([255.0, 48.0, 48.0], dtype=np.float32)
+    overlay[mask] = overlay[mask] * (1.0 - alpha) + sprite_color * alpha
+    return np.clip(overlay, 0, 255).astype(np.uint8)
+
+
 def draw_action_overlay(
     surface: pygame.Surface,
     font: pygame.font.Font,
@@ -423,7 +492,17 @@ def draw_action_overlay(
     surface.blit(font.render("normalized", True, (120, 120, 125)), (pos_x, next_y + 2))
 
 
-def run(recording: NormalizedRecording, *, scale: int, ram_scale: int, fps_override: float | None, start_frame: int, no_audio: bool) -> None:
+def run(
+    recording: NormalizedRecording,
+    *,
+    scale: int,
+    ram_scale: int,
+    fps_override: float | None,
+    start_frame: int,
+    no_audio: bool,
+    show_sprite_mask: bool,
+    sprite_mask_alpha: float,
+) -> None:
     frame_count, frame_height, frame_width = recording.frames.shape
     if start_frame >= frame_count:
         raise ValueError(f"--start-frame must be in [0, {frame_count - 1}], got {start_frame}")
@@ -532,6 +611,11 @@ def run(recording: NormalizedRecording, *, scale: int, ram_scale: int, fps_overr
                     start_audio()
 
             rgb = recording.palette[recording.frames[frame_index]]
+            sprite_mask = None
+            if show_sprite_mask:
+                sprite_mask = sprite_mask_for_frame(recording, frame_index, rgb.shape[:2])
+                if sprite_mask is not None:
+                    rgb = apply_sprite_mask_overlay(rgb, sprite_mask, sprite_mask_alpha)
             game_surface = pygame.surfarray.make_surface(np.transpose(rgb, (1, 0, 2)))
             if game_surface.get_size() != (game_width, game_height):
                 game_surface = pygame.transform.scale(game_surface, (game_width, game_height))
@@ -566,6 +650,8 @@ def run(recording: NormalizedRecording, *, scale: int, ram_scale: int, fps_overr
                 parts.append("PAUSED")
             if audio_enabled:
                 parts.append(f"audio {recording.audio_sample_rate} Hz")
+            if sprite_mask is not None:
+                parts.append(f"sprite mask {float(sprite_mask.mean() * 100.0):.2f}%")
             hud_text = hud_font.render("  ".join(parts), True, (190, 190, 190))
             screen.blit(hud_text, (8, hud_y + (HUD_HEIGHT - hud_text.get_height()) // 2))
 
@@ -587,6 +673,10 @@ def main() -> None:
     print(f"Frames: {len(recording.frames)} @ {recording.video_fps:.6g} FPS, shape={recording.frames.shape[1:]}")
     if recording.audio is not None:
         print(f"Audio: {recording.audio.shape}, {recording.audio_sample_rate} Hz")
+    if recording.sprite_mask is not None:
+        print(f"Sprite mask: {recording.sprite_mask.shape} from {recording.sprite_mask_path}")
+    else:
+        print(f"Sprite mask: not found ({sprite_mask_sidecar_path(recording.path)})")
     if args.fps is not None:
         print("Audio disabled because playback FPS was overridden")
     run(
@@ -596,6 +686,8 @@ def main() -> None:
         fps_override=args.fps,
         start_frame=args.start_frame,
         no_audio=args.no_audio,
+        show_sprite_mask=not args.no_sprite_mask,
+        sprite_mask_alpha=args.sprite_mask_alpha,
     )
 
 

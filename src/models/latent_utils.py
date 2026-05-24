@@ -324,6 +324,8 @@ def denoise_future_segment(
         batch, channels, 1, height, width,
         device=history_latents.device, dtype=history_latents.dtype,
     )
+    action_cfg_scale = float(action_cfg_scale)
+    use_action_cfg = not math.isclose(action_cfg_scale, 1.0)
 
     if not (hasattr(model, "encode_history") and hasattr(model, "decode_future")):
         def velocity_fn(current_future: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
@@ -333,9 +335,8 @@ def denoise_future_segment(
                     model_input,
                     actions,
                     t,
-                    action_cond_scale=1.0,
                 )
-                if math.isclose(float(action_cfg_scale), 1.0):
+                if not use_action_cfg:
                     return velocity_cond
                 velocity_uncond = model(
                     model_input,
@@ -343,7 +344,7 @@ def denoise_future_segment(
                     t,
                     action_cond_scale=0.0,
                 )
-                return velocity_uncond + float(action_cfg_scale) * (
+                return velocity_uncond + action_cfg_scale * (
                     velocity_cond - velocity_uncond
                 )
 
@@ -357,7 +358,7 @@ def denoise_future_segment(
     with autocast_ctx():
         encoded_cond = model.encode_history(history_latents, actions[:, :ctx])
         encoded_uncond = None
-        if not math.isclose(float(action_cfg_scale), 1.0):
+        if use_action_cfg:
             encoded_uncond = model.encode_history(
                 history_latents,
                 actions[:, :ctx],
@@ -369,8 +370,9 @@ def denoise_future_segment(
     def velocity_fn(current_future: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         with autocast_ctx():
             velocity_cond = model.decode_future(current_future, actions, t, encoded_cond)
-            if encoded_uncond is None:
+            if not use_action_cfg:
                 return velocity_cond
+            assert encoded_uncond is not None
             velocity_uncond = model.decode_future(
                 current_future,
                 actions,
@@ -378,7 +380,7 @@ def denoise_future_segment(
                 encoded_uncond,
                 action_cond_scale=0.0,
             )
-            return velocity_uncond + float(action_cfg_scale) * (
+            return velocity_uncond + action_cfg_scale * (
                 velocity_cond - velocity_uncond
             )
 

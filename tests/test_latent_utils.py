@@ -61,6 +61,54 @@ class DummyCFGModel(torch.nn.Module):
         return encoded_term + scale.view(batch, 1, 1, 1, 1) * action_term + time_term
 
 
+class CountingCFGModel(DummyCFGModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conditional_encode_calls = 0
+        self.unconditional_encode_calls = 0
+        self.conditional_decode_calls = 0
+        self.unconditional_decode_calls = 0
+
+    @staticmethod
+    def _is_unconditional(action_cond_scale: torch.Tensor | float | None) -> bool:
+        if action_cond_scale is None:
+            return False
+        scale = torch.as_tensor(action_cond_scale)
+        return bool(torch.all(scale == 0.0).item())
+
+    def encode_history(
+        self,
+        history_latents: torch.Tensor,
+        history_actions: torch.Tensor,
+        action_cond_scale: torch.Tensor | float | None = None,
+    ) -> torch.Tensor:
+        if self._is_unconditional(action_cond_scale):
+            self.unconditional_encode_calls += 1
+        else:
+            self.conditional_encode_calls += 1
+        return super().encode_history(history_latents, history_actions, action_cond_scale)
+
+    def decode_future(
+        self,
+        noisy_future: torch.Tensor,
+        actions: torch.Tensor,
+        timesteps: torch.Tensor,
+        encoded_history: torch.Tensor,
+        action_cond_scale: torch.Tensor | float | None = None,
+    ) -> torch.Tensor:
+        if self._is_unconditional(action_cond_scale):
+            self.unconditional_decode_calls += 1
+        else:
+            self.conditional_decode_calls += 1
+        return super().decode_future(
+            noisy_future,
+            actions,
+            timesteps,
+            encoded_history,
+            action_cond_scale,
+        )
+
+
 def _run_segment(scale: float) -> torch.Tensor:
     model = DummyCFGModel()
     torch.manual_seed(7)
@@ -124,6 +172,44 @@ def test_action_cfg_scale_one_matches_conditional_path() -> None:
     out_a = _run_segment(1.0)
     out_b = _run_segment(1.0)
     assert torch.allclose(out_a, out_b)
+
+
+def test_action_cfg_scale_near_one_skips_unconditional_encoder_decoder_calls() -> None:
+    model = CountingCFGModel()
+    history = torch.randn(2, 3, 2, 2, 2)
+    actions = torch.tensor([[[1, 1], [2, 2], [3, 3]], [[4, 4], [5, 5], [6, 6]]], dtype=torch.long)
+
+    denoise_future_segment(
+        model,
+        history_latents=history,
+        actions=actions,
+        ode_steps=2,
+        action_cfg_scale=1.0 + 1e-10,
+    )
+
+    assert model.conditional_encode_calls == 1
+    assert model.unconditional_encode_calls == 0
+    assert model.conditional_decode_calls == 4
+    assert model.unconditional_decode_calls == 0
+
+
+def test_action_cfg_scale_enabled_uses_unconditional_encoder_decoder_calls() -> None:
+    model = CountingCFGModel()
+    history = torch.randn(2, 3, 2, 2, 2)
+    actions = torch.tensor([[[1, 1], [2, 2], [3, 3]], [[4, 4], [5, 5], [6, 6]]], dtype=torch.long)
+
+    denoise_future_segment(
+        model,
+        history_latents=history,
+        actions=actions,
+        ode_steps=2,
+        action_cfg_scale=1.5,
+    )
+
+    assert model.conditional_encode_calls == 1
+    assert model.unconditional_encode_calls == 1
+    assert model.conditional_decode_calls == 4
+    assert model.unconditional_decode_calls == 4
 
 
 def test_action_cfg_scale_zero_matches_unconditional_branch() -> None:

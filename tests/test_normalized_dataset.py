@@ -64,6 +64,40 @@ def test_runtime_frame_resize_supports_half_resolution(tmp_path: Path) -> None:
     assert sample["frames"].shape == (4, 112, 112)
 
 
+def test_sprite_mask_sidecar_is_returned_with_frames(tmp_path: Path) -> None:
+    np.savez_compressed(
+        tmp_path / "sample.npz",
+        frames=np.zeros((8, 224, 224), dtype=np.uint8),
+        actions=np.zeros((8,), dtype=np.uint8),
+        ram=np.zeros((8, 4), dtype=np.uint8),
+    )
+    sprite_mask = np.zeros((8, 224, 224), dtype=bool)
+    sprite_mask[2:6, 10:20, 30:40] = True
+    np.save(tmp_path / "sample.sprite_mask.npy", sprite_mask)
+
+    dataset = NormalizedSequenceDataset(tmp_path, clip_frames=4, include_sprite_masks=True)
+    sample = dataset[2]
+
+    assert sample["sprite_mask"].dtype == torch.bool
+    assert sample["sprite_mask"].shape == (4, 224, 224)
+    assert sample["sprite_mask"][:, 10:20, 30:40].all()
+
+
+def test_missing_sprite_mask_returns_empty_mask(tmp_path: Path) -> None:
+    np.savez_compressed(
+        tmp_path / "sample.npz",
+        frames=np.zeros((8, 224, 224), dtype=np.uint8),
+        actions=np.zeros((8,), dtype=np.uint8),
+        ram=np.zeros((8, 4), dtype=np.uint8),
+    )
+
+    dataset = NormalizedSequenceDataset(tmp_path, clip_frames=4, include_sprite_masks=True)
+    sample = dataset[0]
+
+    assert sample["sprite_mask"].shape == (4, 224, 224)
+    assert not sample["sprite_mask"].any()
+
+
 def test_frames_are_returned_as_uint8_even_if_source_is_int64(tmp_path: Path) -> None:
     np.savez_compressed(
         tmp_path / "sample.npz",

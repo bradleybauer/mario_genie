@@ -48,6 +48,17 @@ class TestAlignActionsToLatentTime:
         for k in range(T_LAT):
             assert (aligned[:, k] == actions[:, 2 * k]).all()
 
+    def test_selects_consecutive_indices_for_stride_one(self) -> None:
+        actions = torch.arange(B * 64).reshape(B, 64)
+        aligned = align_actions_to_latent_time(actions, 64, temporal_stride=1)
+        assert aligned.shape == (B, 64)
+        assert torch.equal(aligned, actions)
+
+    def test_accepts_already_latent_aligned_actions(self) -> None:
+        actions = torch.arange(B * T_LAT).reshape(B, T_LAT)
+        aligned = align_actions_to_latent_time(actions, T_LAT)
+        assert torch.equal(aligned, actions)
+
 
 # ---------------------------------------------------------------------------
 # NextFramePredictor
@@ -89,6 +100,20 @@ class TestNextFramePredictor:
         loss = torch.nn.functional.mse_loss(preds, targets)
         assert loss.ndim == 0
         assert loss.item() >= 0
+
+    def test_stride_one_actions_match_per_frame_latents(self) -> None:
+        predictor = NextFramePredictor(
+            latent_dim=C,
+            latent_height=H,
+            latent_width=W,
+            num_actions=NUM_ACTIONS,
+            action_temporal_stride=1,
+        )
+        posterior_mean = torch.randn(B, C, 64, H, W, requires_grad=True)
+        actions = torch.randint(0, NUM_ACTIONS, (B, 64))
+        preds, targets = predictor(posterior_mean, actions)
+        assert preds.shape == (B, 63, FLATTENED_PROJECTED_DIM)
+        assert targets.shape == (B, 63, FLATTENED_PROJECTED_DIM)
 
 
 # ---------------------------------------------------------------------------

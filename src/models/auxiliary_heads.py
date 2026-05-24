@@ -19,21 +19,36 @@ from torch import Tensor, nn
 # ---------------------------------------------------------------------------
 
 
-def align_actions_to_latent_time(actions: Tensor, t_lat: int) -> Tensor:
+def align_actions_to_latent_time(actions: Tensor, t_lat: int, *, temporal_stride: int = 2) -> Tensor:
     """Select actions aligned to latent temporal grid.
 
-    The video VAE pair-packs frames (0,1), (2,3), … so latent frame *k*
-    corresponds to input frames *2k* and *2k+1*.  We take the action at the
-    first frame of each pair (even indices).
+    For temporally downsampled latents, latent frame *k* corresponds to input
+    frame ``k * temporal_stride``.  If the actions are already latent-aligned,
+    their temporal length may exactly match ``t_lat`` and they are returned as-is.
 
     Args:
         actions: ``(B, T_input)`` per-frame action indices.
         t_lat:   number of latent temporal frames.
+        temporal_stride: input-frame stride between consecutive latent frames.
 
     Returns:
         ``(B, t_lat)`` action indices aligned to latent frames.
     """
-    return actions[:, : 2 * t_lat : 2]
+    if actions.ndim != 2:
+        raise ValueError(f"Expected actions with shape (B, T), got {tuple(actions.shape)}")
+    if t_lat <= 0:
+        raise ValueError("t_lat must be > 0")
+    if temporal_stride <= 0:
+        raise ValueError("temporal_stride must be > 0")
+    if actions.shape[1] == t_lat:
+        return actions
+    max_action_index = (t_lat - 1) * temporal_stride
+    if actions.shape[1] <= max_action_index:
+        raise ValueError(
+            f"Cannot align {actions.shape[1]} action frames to {t_lat} latent frames "
+            f"with temporal_stride={temporal_stride}"
+        )
+    return actions[:, : max_action_index + 1 : temporal_stride]
 
 
 # ---------------------------------------------------------------------------
@@ -52,8 +67,12 @@ class NextFramePredictor(nn.Module):
         action_embed_dim: int = 16,
         hidden_dim: int = 128,
         projected_latent_dim: int | None = None,
+        action_temporal_stride: int = 2,
     ) -> None:
         super().__init__()
+        if action_temporal_stride <= 0:
+            raise ValueError("action_temporal_stride must be > 0")
+        self.action_temporal_stride = action_temporal_stride
         projected_latent_dim = max(1, latent_dim // 2) if projected_latent_dim is None else projected_latent_dim
         flattened_latent_dim = projected_latent_dim * latent_height * latent_width
         self.feature_proj = nn.Conv3d(latent_dim, projected_latent_dim, kernel_size=1)
@@ -84,7 +103,11 @@ class NextFramePredictor(nn.Module):
         z = rearrange(z, "b c t h w -> b t (c h w)")
         t_lat = z.shape[1]
 
-        aligned_actions = align_actions_to_latent_time(actions, t_lat).long()  # (B, T_lat)
+        aligned_actions = align_actions_to_latent_time(
+            actions,
+            t_lat,
+            temporal_stride=self.action_temporal_stride,
+        ).long()  # (B, T_lat)
         a_embed = self.action_embed(aligned_actions)  # (B, T_lat, action_embed_dim)
 
         # Predict z_{t+1} from (z_t, a_t) for t in [0, T_lat - 1).
