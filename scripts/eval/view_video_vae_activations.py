@@ -148,16 +148,18 @@ def _build_model(config: dict, device: torch.device) -> torch.nn.Module:
         "dropout": float(_config_value(mcfg, tcfg, "dropout", config.get("dropout", 0.0))),
     }
     if model_name == "video_vit_vae":
+        clip_frames = int(_config_value(mcfg, tcfg, "clip_frames", config.get("clip_frames", 512)))
+        default_temporal_positions = (clip_frames + 1) // 2 if common_kwargs["temporal_downsample"] == 1 else clip_frames
         model = VideoViTVAE(
             **common_kwargs,
             hidden_dim=_config_value(mcfg, tcfg, "vit_hidden_dim", None),
             depth=int(_config_value(mcfg, tcfg, "vit_depth", 6)),
             num_heads=int(_config_value(mcfg, tcfg, "vit_heads", 8)),
             mlp_ratio=float(_config_value(mcfg, tcfg, "vit_mlp_ratio", 4.0)),
-            max_temporal_positions=int(_config_value(mcfg, tcfg, "vit_max_temporal_positions", 512)),
             encoder_attention_window=int(_config_value(mcfg, tcfg, "vit_encoder_attention_window", 16)),
             decoder_attention_window=_config_value(mcfg, tcfg, "vit_decoder_attention_window", None),
-            architecture=str(_config_value(mcfg, tcfg, "vit_architecture", "overlap-causal")),
+            temporal_position_encoding=str(_config_value(mcfg, tcfg, "vit_temporal_position_encoding", "rope")),
+            max_temporal_positions=int(_config_value(mcfg, tcfg, "vit_max_temporal_positions", default_temporal_positions)),
         )
     elif model_name in {"video_vae", ""}:
         model = VideoVAE(**common_kwargs)
@@ -228,10 +230,7 @@ def _group_activation_channels(activation: np.ndarray, target_channels: int) -> 
 
 def _default_activation_stages(model: torch.nn.Module) -> tuple[str, ...]:
     if isinstance(model, VideoViTVAE):
-        if model.architecture == "original":
-            candidates = ("patch_embed", "encoder_out", "decoder_out")
-        else:
-            candidates = DEFAULT_VIT_ACTIVATION_STAGES
+        candidates = DEFAULT_VIT_ACTIVATION_STAGES
     else:
         candidates = DEFAULT_ACTIVATION_STAGES
     return tuple(name for name in candidates if name in model._modules)

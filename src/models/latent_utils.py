@@ -208,16 +208,18 @@ def load_video_vae(
         "latent_grid_size": resolve_latent_grid_size(model_cfg, cfg),
     }
     if model_type == "video_vit_vae":
+        clip_frames = int(config_value(model_cfg, training_cfg, cfg, "clip_frames", 512))
+        default_temporal_positions = (clip_frames + 1) // 2 if temporal_downsample == 1 else clip_frames
         vae = VideoViTVAE(
             **common_kwargs,
             hidden_dim=config_value(model_cfg, training_cfg, cfg, "vit_hidden_dim", None),
             depth=int(config_value(model_cfg, training_cfg, cfg, "vit_depth", 6)),
             num_heads=int(config_value(model_cfg, training_cfg, cfg, "vit_heads", 8)),
             mlp_ratio=float(config_value(model_cfg, training_cfg, cfg, "vit_mlp_ratio", 4.0)),
-            max_temporal_positions=int(config_value(model_cfg, training_cfg, cfg, "vit_max_temporal_positions", 512)),
             encoder_attention_window=int(config_value(model_cfg, training_cfg, cfg, "vit_encoder_attention_window", 16)),
             decoder_attention_window=config_value(model_cfg, training_cfg, cfg, "vit_decoder_attention_window", None),
-            architecture=str(config_value(model_cfg, training_cfg, cfg, "vit_architecture", "overlap-causal")),
+            temporal_position_encoding=str(config_value(model_cfg, training_cfg, cfg, "vit_temporal_position_encoding", "rope")),
+            max_temporal_positions=int(config_value(model_cfg, training_cfg, cfg, "vit_max_temporal_positions", default_temporal_positions)),
         )
     else:
         vae = VideoVAE(**common_kwargs)
@@ -234,7 +236,8 @@ def load_video_vae(
         "latent_grid_size": int(common_kwargs["latent_grid_size"]),
     }
     if model_type == "video_vit_vae":
-        summary["vit_architecture"] = str(config_value(model_cfg, training_cfg, cfg, "vit_architecture", "overlap-causal"))
+        summary["vit_architecture"] = "overlap-causal-stream"
+        summary["vit_temporal_position_encoding"] = str(config_value(model_cfg, training_cfg, cfg, "vit_temporal_position_encoding", "rope"))
     return vae, summary
 
 

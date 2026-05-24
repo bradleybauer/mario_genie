@@ -26,10 +26,6 @@ _OVERLAP_DECODER_PATCH_SIZE = 8
 _OVERLAP_DECODER_STRIDE = 4
 
 
-def _original_patch_size_for_latent_grid(*, latent_grid_size: int) -> int:
-    return 16 if normalize_latent_grid_size(latent_grid_size) == 14 else 32
-
-
 def _patch_grid_size(size: int, *, patch_size: int) -> int:
     if size % patch_size != 0:
         raise ValueError(f"size={size} must be divisible by patch_size={patch_size}")
@@ -43,60 +39,6 @@ def _merge_factor_for_latent_grid(*, patch_grid_size: int, latent_grid_size: int
             f"patch_grid_size={patch_grid_size} must be divisible by latent_grid_size={latent_grid_size}"
         )
     return patch_grid_size // latent_grid_size
-
-
-def _make_transformer_encoder(
-    *,
-    hidden_dim: int,
-    depth: int,
-    num_heads: int,
-    mlp_ratio: float,
-    dropout: float,
-) -> nn.TransformerEncoder:
-    if depth <= 0:
-        raise ValueError("depth must be > 0")
-    if num_heads <= 0:
-        raise ValueError("num_heads must be > 0")
-    if hidden_dim % num_heads != 0:
-        raise ValueError(f"hidden_dim={hidden_dim} must be divisible by num_heads={num_heads}")
-    if mlp_ratio <= 0.0:
-        raise ValueError("mlp_ratio must be > 0")
-    layer = nn.TransformerEncoderLayer(
-        d_model=hidden_dim,
-        nhead=num_heads,
-        dim_feedforward=max(int(hidden_dim * mlp_ratio), hidden_dim),
-        dropout=dropout,
-        activation="gelu",
-        batch_first=True,
-        norm_first=True,
-    )
-    return nn.TransformerEncoder(
-        layer,
-        num_layers=depth,
-        norm=nn.LayerNorm(hidden_dim),
-        enable_nested_tensor=False,
-    )
-
-
-def _make_temporal_causal_window_mask(
-    *,
-    frames: int,
-    height: int,
-    width: int,
-    window_size: int,
-    device: torch.device,
-) -> Tensor:
-    if frames <= 0:
-        raise ValueError("frames must be > 0")
-    if height <= 0 or width <= 0:
-        raise ValueError("height and width must be > 0")
-    if window_size <= 0:
-        raise ValueError("window_size must be > 0")
-    tokens_per_frame = height * width
-    frame_ids = torch.arange(frames, device=device).repeat_interleave(tokens_per_frame)
-    query_frames = frame_ids.unsqueeze(1)
-    key_frames = frame_ids.unsqueeze(0)
-    return (key_frames > query_frames) | (key_frames < query_frames - (window_size - 1))
 
 
 def _make_temporal_causal_window_mask_from_positions(
@@ -120,16 +62,18 @@ def _temporal_context_frames(*, depth: int, window_size: int) -> int:
     return depth * (window_size - 1)
 
 
-def _apply_transformer_to_video_tokens(
-    x: Tensor,
-    transformer: nn.TransformerEncoder,
-    *,
-    attn_mask: Tensor | None = None,
-) -> Tensor:
-    batch_size, channels, frames, height, width = x.shape
-    tokens = x.permute(0, 2, 3, 4, 1).reshape(batch_size, frames * height * width, channels)
-    tokens = transformer(tokens, mask=attn_mask)
-    return tokens.reshape(batch_size, frames, height, width, channels).permute(0, 4, 1, 2, 3)
+def _latent_time_length_for_frames(frames: int, *, temporal_downsample: int) -> int:
+    if frames <= 0:
+        raise ValueError("frames must be > 0")
+    if temporal_downsample == 1:
+        return (frames + 1) // 2
+    return frames
+
+
+def _validate_temporal_position_encoding(value: str) -> str:
+    if value not in {"learned", "rope"}:
+        raise ValueError("temporal_position_encoding must be 'learned' or 'rope'")
+    return value
 
 
 def _apply_temporal_rope(x: Tensor, frame_positions: Tensor) -> Tensor:
@@ -154,13 +98,14 @@ def _apply_temporal_rope(x: Tensor, frame_positions: Tensor) -> Tensor:
     return torch.cat((x_rope, x_pass), dim=-1)
 
 
-class TemporalRoPECausalSelfAttention(nn.Module):
+class TemporalCausalSelfAttention(nn.Module):
     def __init__(
         self,
         *,
         hidden_dim: int,
         num_heads: int,
         dropout: float,
+        temporal_position_encoding: str,
     ) -> None:
         super().__init__()
         if num_heads <= 0:
@@ -170,6 +115,7 @@ class TemporalRoPECausalSelfAttention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = hidden_dim // num_heads
         self.scale = self.head_dim**-0.5
+        self.temporal_position_encoding = _validate_temporal_position_encoding(temporal_position_encoding)
         self.qkv = nn.Linear(hidden_dim, hidden_dim * 3)
         self.attn_drop = nn.Dropout(dropout)
         self.proj = nn.Linear(hidden_dim, hidden_dim)
@@ -180,8 +126,9 @@ class TemporalRoPECausalSelfAttention(nn.Module):
         qkv = self.qkv(x).reshape(batch_size, tokens, 3, self.num_heads, self.head_dim)
         qkv = qkv.permute(2, 0, 3, 1, 4)
         query, key, value = qkv.unbind(0)
-        query = _apply_temporal_rope(query, frame_positions)
-        key = _apply_temporal_rope(key, frame_positions)
+        if self.temporal_position_encoding == "rope":
+            query = _apply_temporal_rope(query, frame_positions)
+            key = _apply_temporal_rope(key, frame_positions)
         attn = (query * self.scale) @ key.transpose(-2, -1)
         attn = attn.masked_fill(attn_mask.unsqueeze(0).unsqueeze(0), torch.finfo(attn.dtype).min)
         attn = self.attn_drop(attn.softmax(dim=-1))
@@ -189,7 +136,7 @@ class TemporalRoPECausalSelfAttention(nn.Module):
         return self.proj_drop(self.proj(x))
 
 
-class TemporalRoPECausalTransformerLayer(nn.Module):
+class TemporalCausalTransformerLayer(nn.Module):
     def __init__(
         self,
         *,
@@ -197,15 +144,17 @@ class TemporalRoPECausalTransformerLayer(nn.Module):
         num_heads: int,
         mlp_ratio: float,
         dropout: float,
+        temporal_position_encoding: str,
     ) -> None:
         super().__init__()
         if mlp_ratio <= 0.0:
             raise ValueError("mlp_ratio must be > 0")
         self.norm1 = nn.LayerNorm(hidden_dim)
-        self.attn = TemporalRoPECausalSelfAttention(
+        self.attn = TemporalCausalSelfAttention(
             hidden_dim=hidden_dim,
             num_heads=num_heads,
             dropout=dropout,
+            temporal_position_encoding=temporal_position_encoding,
         )
         self.norm2 = nn.LayerNorm(hidden_dim)
         mlp_hidden_dim = max(int(hidden_dim * mlp_ratio), hidden_dim)
@@ -222,7 +171,7 @@ class TemporalRoPECausalTransformerLayer(nn.Module):
         return x + self.mlp(self.norm2(x))
 
 
-class TemporalRoPECausalTransformer(nn.Module):
+class TemporalCausalTransformer(nn.Module):
     def __init__(
         self,
         *,
@@ -232,41 +181,68 @@ class TemporalRoPECausalTransformer(nn.Module):
         mlp_ratio: float,
         dropout: float,
         window_size: int,
+        temporal_position_encoding: str,
+        max_temporal_positions: int,
     ) -> None:
         super().__init__()
         if depth <= 0:
             raise ValueError("depth must be > 0")
         if window_size <= 0:
             raise ValueError("window_size must be > 0")
+        if max_temporal_positions <= 0:
+            raise ValueError("max_temporal_positions must be > 0")
+        self.hidden_dim = hidden_dim
         self.window_size = int(window_size)
         self.context_frames = _temporal_context_frames(depth=depth, window_size=window_size)
+        self.temporal_position_encoding = _validate_temporal_position_encoding(temporal_position_encoding)
+        self.max_temporal_positions = int(max_temporal_positions)
+        self.temporal_pos = (
+            nn.Parameter(torch.zeros(1, hidden_dim, self.max_temporal_positions, 1, 1))
+            if self.temporal_position_encoding == "learned"
+            else None
+        )
         self.layers = nn.ModuleList(
             [
-                TemporalRoPECausalTransformerLayer(
+                TemporalCausalTransformerLayer(
                     hidden_dim=hidden_dim,
                     num_heads=num_heads,
                     mlp_ratio=mlp_ratio,
                     dropout=dropout,
+                    temporal_position_encoding=self.temporal_position_encoding,
                 )
                 for _ in range(depth)
             ]
         )
         self.norm = nn.LayerNorm(hidden_dim)
+        if self.temporal_pos is not None:
+            nn.init.trunc_normal_(self.temporal_pos, std=0.02)
+
+    def _add_learned_temporal_position(self, x: Tensor, frame_positions: Tensor) -> Tensor:
+        if self.temporal_pos is None:
+            return x
+        if frame_positions[0].item() < 0 or frame_positions[-1].item() >= self.max_temporal_positions:
+            raise ValueError(
+                f"learned temporal position table has length {self.max_temporal_positions}, "
+                f"but positions {int(frame_positions[0])}..{int(frame_positions[-1])} were requested"
+            )
+        temporal_pos = self.temporal_pos[:, :, frame_positions]
+        return x + temporal_pos.to(device=x.device, dtype=x.dtype)
 
     def forward(self, x: Tensor, *, start_frame: int = 0) -> Tensor:
         batch_size, channels, frames, height, width = x.shape
         if frames <= 0:
             return x
         frame_positions = torch.arange(start_frame, start_frame + frames, device=x.device)
-        frame_positions = frame_positions.repeat_interleave(height * width)
+        x = self._add_learned_temporal_position(x, frame_positions)
+        token_frame_positions = frame_positions.repeat_interleave(height * width)
         attn_mask = _make_temporal_causal_window_mask_from_positions(
-            query_frame_positions=frame_positions,
-            key_frame_positions=frame_positions,
+            query_frame_positions=token_frame_positions,
+            key_frame_positions=token_frame_positions,
             window_size=self.window_size,
         )
         tokens = x.permute(0, 2, 3, 4, 1).reshape(batch_size, frames * height * width, channels)
         for layer in self.layers:
-            tokens = layer(tokens, frame_positions=frame_positions, attn_mask=attn_mask)
+            tokens = layer(tokens, frame_positions=token_frame_positions, attn_mask=attn_mask)
         tokens = self.norm(tokens)
         return tokens.reshape(batch_size, frames, height, width, channels).permute(0, 4, 1, 2, 3)
 
@@ -283,125 +259,6 @@ class LocalResidualBlock3D(nn.Module):
         return x + self.conv2(F.gelu(self.conv1(F.gelu(x))))
 
 
-class CausalOverlappingPatchDecoder(nn.Module):
-    def __init__(
-        self,
-        *,
-        latent_channels: int,
-        hidden_dim: int,
-        num_colors: int,
-        temporal_patch: int,
-        latent_grid_size: int,
-        depth: int,
-        num_heads: int,
-        mlp_ratio: float,
-        dropout: float,
-        max_temporal_positions: int,
-    ) -> None:
-        super().__init__()
-        self.latent_grid_size = normalize_latent_grid_size(latent_grid_size)
-        self.feature_grid_size = _patch_grid_size(
-            VIDEO_VAE_FRAME_HEIGHT,
-            patch_size=_OVERLAP_DECODER_STRIDE,
-        )
-        if self.feature_grid_size % self.latent_grid_size != 0:
-            raise ValueError(
-                f"feature_grid_size={self.feature_grid_size} must be divisible by "
-                f"latent_grid_size={self.latent_grid_size}"
-            )
-        expand_factor = self.feature_grid_size // self.latent_grid_size
-        self.expand_factor = expand_factor
-        self.in_proj = nn.Conv3d(latent_channels, hidden_dim, kernel_size=1)
-        self.mixer = _make_transformer_encoder(
-            hidden_dim=hidden_dim,
-            depth=depth,
-            num_heads=num_heads,
-            mlp_ratio=mlp_ratio,
-            dropout=dropout,
-        )
-        self.token_expand = nn.Linear(hidden_dim, hidden_dim * expand_factor * expand_factor)
-        self.feature_blocks = nn.Sequential(LocalResidualBlock3D(hidden_dim), LocalResidualBlock3D(hidden_dim))
-        self.temporal_upsample = (
-            nn.ConvTranspose3d(
-                hidden_dim,
-                hidden_dim,
-                kernel_size=(temporal_patch, 1, 1),
-                stride=(temporal_patch, 1, 1),
-            )
-            if temporal_patch > 1
-            else nn.Identity()
-        )
-        self.overlap_unpatchify = nn.ConvTranspose3d(
-            hidden_dim,
-            num_colors,
-            kernel_size=(1, _OVERLAP_DECODER_PATCH_SIZE, _OVERLAP_DECODER_PATCH_SIZE),
-            stride=(1, _OVERLAP_DECODER_STRIDE, _OVERLAP_DECODER_STRIDE),
-            padding=(0, 2, 2),
-        )
-        self.temporal_pos = nn.Parameter(torch.zeros(1, hidden_dim, max_temporal_positions, 1, 1))
-        self.latent_spatial_pos = nn.Parameter(torch.zeros(1, hidden_dim, 1, self.latent_grid_size, self.latent_grid_size))
-        self.feature_spatial_pos = nn.Parameter(torch.zeros(1, hidden_dim, 1, self.feature_grid_size, self.feature_grid_size))
-        nn.init.trunc_normal_(self.temporal_pos, std=0.02)
-        nn.init.trunc_normal_(self.latent_spatial_pos, std=0.02)
-        nn.init.trunc_normal_(self.feature_spatial_pos, std=0.02)
-
-    def _add_position(self, x: Tensor, spatial_pos: Tensor) -> Tensor:
-        _, _, frames, height, width = x.shape
-        if frames <= self.temporal_pos.shape[2]:
-            temporal_pos = self.temporal_pos[:, :, :frames]
-        else:
-            temporal_pos = F.interpolate(
-                self.temporal_pos.squeeze(-1).squeeze(-1),
-                size=frames,
-                mode="linear",
-                align_corners=False,
-            ).unsqueeze(-1).unsqueeze(-1)
-        if (height, width) != (spatial_pos.shape[3], spatial_pos.shape[4]):
-            spatial_pos = F.interpolate(
-                spatial_pos.squeeze(2),
-                size=(height, width),
-                mode="bicubic",
-                align_corners=False,
-            ).unsqueeze(2)
-        return x + temporal_pos.to(device=x.device, dtype=x.dtype) + spatial_pos.to(device=x.device, dtype=x.dtype)
-
-    def _expand_to_feature_grid(self, x: Tensor) -> Tensor:
-        batch_size, channels, frames, height, width = x.shape
-        if (height, width) != (self.latent_grid_size, self.latent_grid_size):
-            raise ValueError(
-                f"Expected {self.latent_grid_size}x{self.latent_grid_size} latents before overlap upsample, "
-                f"got {(height, width)}"
-            )
-        factor = self.expand_factor
-        x = x.permute(0, 2, 3, 4, 1)
-        x = self.token_expand(x)
-        x = x.reshape(batch_size, frames, height, width, factor, factor, channels)
-        return x.permute(0, 6, 1, 2, 4, 3, 5).reshape(
-            batch_size,
-            channels,
-            frames,
-            self.feature_grid_size,
-            self.feature_grid_size,
-        )
-
-    def forward(self, latents: Tensor) -> Tensor:
-        x = self.in_proj(latents)
-        x = self._add_position(x, self.latent_spatial_pos)
-        attn_mask = _make_temporal_causal_window_mask(
-            frames=x.shape[2],
-            height=x.shape[3],
-            width=x.shape[4],
-            window_size=x.shape[2],
-            device=x.device,
-        )
-        x = _apply_transformer_to_video_tokens(x, self.mixer, attn_mask=attn_mask)
-        x = self._expand_to_feature_grid(x)
-        x = self._add_position(x, self.feature_spatial_pos)
-        x = self.feature_blocks(x)
-        x = self.temporal_upsample(x)
-        return self.overlap_unpatchify(x)
-
-
 class StreamingCausalOverlappingPatchDecoder(nn.Module):
     def __init__(
         self,
@@ -416,6 +273,8 @@ class StreamingCausalOverlappingPatchDecoder(nn.Module):
         mlp_ratio: float,
         dropout: float,
         attention_window: int,
+        temporal_position_encoding: str,
+        max_temporal_positions: int,
     ) -> None:
         super().__init__()
         self.num_colors = num_colors
@@ -433,13 +292,15 @@ class StreamingCausalOverlappingPatchDecoder(nn.Module):
         self.expand_factor = expand_factor
         self.context_frames = _temporal_context_frames(depth=depth, window_size=attention_window)
         self.in_proj = nn.Conv3d(latent_channels, hidden_dim, kernel_size=1)
-        self.mixer = TemporalRoPECausalTransformer(
+        self.mixer = TemporalCausalTransformer(
             hidden_dim=hidden_dim,
             depth=depth,
             num_heads=num_heads,
             mlp_ratio=mlp_ratio,
             dropout=dropout,
             window_size=attention_window,
+            temporal_position_encoding=temporal_position_encoding,
+            max_temporal_positions=max_temporal_positions,
         )
         self.token_expand = nn.Linear(hidden_dim, hidden_dim * expand_factor * expand_factor)
         self.feature_blocks = nn.Sequential(LocalResidualBlock3D(hidden_dim), LocalResidualBlock3D(hidden_dim))
@@ -568,42 +429,31 @@ class VideoViTVAE(nn.Module):
         depth: int = 6,
         num_heads: int = 8,
         mlp_ratio: float = 4.0,
-        max_temporal_positions: int = 512,
         encoder_attention_window: int = 16,
         decoder_attention_window: int | None = None,
-        architecture: str = "overlap-causal",
+        temporal_position_encoding: str = "learned",
+        max_temporal_positions: int = 512,
     ) -> None:
         super().__init__()
-        if architecture not in ("original", "overlap-causal", "overlap-causal-stream"):
-            raise ValueError(
-                "architecture must be 'original', 'overlap-causal', or 'overlap-causal-stream'"
-            )
         if temporal_downsample not in (0, 1):
             raise ValueError("temporal_downsample must be 0 or 1")
         if not (0.0 <= dropout < 1.0):
             raise ValueError("dropout must be in [0, 1)")
-        if max_temporal_positions <= 0:
-            raise ValueError("max_temporal_positions must be > 0")
         if encoder_attention_window <= 0:
             raise ValueError("encoder_attention_window must be > 0")
         decoder_attention_window = int(decoder_attention_window or encoder_attention_window)
         if decoder_attention_window <= 0:
             raise ValueError("decoder_attention_window must be > 0")
+        if max_temporal_positions <= 0:
+            raise ValueError("max_temporal_positions must be > 0")
         self.num_colors = num_colors
         self.latent_channels = latent_channels
         self.temporal_downsample = temporal_downsample
         self.latent_grid_size = normalize_latent_grid_size(latent_grid_size)
-        self.architecture = architecture
-        self.patch_size = (
-            _original_patch_size_for_latent_grid(latent_grid_size=self.latent_grid_size)
-            if architecture == "original"
-            else _HIERARCHICAL_PATCH_SIZE
-        )
-        self.decoder_patch_size = (
-            _OVERLAP_DECODER_PATCH_SIZE
-            if architecture in {"overlap-causal", "overlap-causal-stream"}
-            else self.patch_size
-        )
+        self.architecture = "overlap-causal-stream"
+        self.temporal_position_encoding = _validate_temporal_position_encoding(temporal_position_encoding)
+        self.patch_size = _HIERARCHICAL_PATCH_SIZE
+        self.decoder_patch_size = _OVERLAP_DECODER_PATCH_SIZE
         self.latent_height = _downsampled_spatial_size(
             VIDEO_VAE_FRAME_HEIGHT,
             latent_grid_size=self.latent_grid_size,
@@ -614,7 +464,7 @@ class VideoViTVAE(nn.Module):
         )
         self.hidden_dim = int(hidden_dim or base_channels * 8)
         self.depth = int(depth)
-        self.max_temporal_positions = max_temporal_positions
+        self.max_temporal_positions = int(max_temporal_positions)
         self.encoder_attention_window = int(encoder_attention_window)
         self.decoder_attention_window = int(decoder_attention_window)
         self.encoder_context_frames = _temporal_context_frames(
@@ -637,92 +487,47 @@ class VideoViTVAE(nn.Module):
             kernel_size=(temporal_patch, self.patch_size, self.patch_size),
             stride=(temporal_patch, self.patch_size, self.patch_size),
         )
-        if architecture == "original":
-            self.patch_mixer = nn.Identity()
-            self.patch_merge = nn.Identity()
-        else:
-            self.patch_mixer = nn.Sequential(
-                nn.GELU(),
-                nn.Conv3d(self.hidden_dim, self.hidden_dim, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
-                nn.GELU(),
-            )
-            self.patch_merge = nn.Conv3d(
-                self.hidden_dim,
-                self.hidden_dim,
-                kernel_size=(1, self.patch_merge_factor, self.patch_merge_factor),
-                stride=(1, self.patch_merge_factor, self.patch_merge_factor),
-            )
-        if architecture == "overlap-causal-stream":
-            self.encoder = TemporalRoPECausalTransformer(
-                hidden_dim=self.hidden_dim,
-                depth=depth,
-                num_heads=num_heads,
-                mlp_ratio=mlp_ratio,
-                dropout=dropout,
-                window_size=self.encoder_attention_window,
-            )
-        else:
-            self.encoder = _make_transformer_encoder(
-                hidden_dim=self.hidden_dim,
-                depth=depth,
-                num_heads=num_heads,
-                mlp_ratio=mlp_ratio,
-                dropout=dropout,
-            )
+        self.patch_mixer = nn.Sequential(
+            nn.GELU(),
+            nn.Conv3d(self.hidden_dim, self.hidden_dim, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
+            nn.GELU(),
+        )
+        self.patch_merge = nn.Conv3d(
+            self.hidden_dim,
+            self.hidden_dim,
+            kernel_size=(1, self.patch_merge_factor, self.patch_merge_factor),
+            stride=(1, self.patch_merge_factor, self.patch_merge_factor),
+        )
+        self.encoder = TemporalCausalTransformer(
+            hidden_dim=self.hidden_dim,
+            depth=depth,
+            num_heads=num_heads,
+            mlp_ratio=mlp_ratio,
+            dropout=dropout,
+            window_size=self.encoder_attention_window,
+            temporal_position_encoding=self.temporal_position_encoding,
+            max_temporal_positions=self.max_temporal_positions,
+        )
         self.encoder_out = nn.Conv3d(self.hidden_dim, latent_channels * 2, kernel_size=1)
 
         self.predictive_latent_pad = nn.Parameter(torch.zeros(1, latent_channels, 1, 1, 1))
-        if architecture == "original":
-            self.decoder_in = nn.Conv3d(latent_channels, self.hidden_dim, kernel_size=1)
-            self.decoder = _make_transformer_encoder(
-                hidden_dim=self.hidden_dim,
-                depth=depth,
-                num_heads=num_heads,
-                mlp_ratio=mlp_ratio,
-                dropout=dropout,
-            )
-            self.decoder_out = nn.ConvTranspose3d(
-                self.hidden_dim,
-                num_colors,
-                kernel_size=(temporal_patch, self.patch_size, self.patch_size),
-                stride=(temporal_patch, self.patch_size, self.patch_size),
-            )
-        elif architecture == "overlap-causal-stream":
-            self.decoder = StreamingCausalOverlappingPatchDecoder(
-                latent_channels=latent_channels,
-                hidden_dim=self.hidden_dim,
-                num_colors=num_colors,
-                temporal_patch=temporal_patch,
-                latent_grid_size=self.latent_grid_size,
-                depth=depth,
-                num_heads=num_heads,
-                mlp_ratio=mlp_ratio,
-                dropout=dropout,
-                attention_window=self.decoder_attention_window,
-            )
-        else:
-            self.decoder = CausalOverlappingPatchDecoder(
-                latent_channels=latent_channels,
-                hidden_dim=self.hidden_dim,
-                num_colors=num_colors,
-                temporal_patch=temporal_patch,
-                latent_grid_size=self.latent_grid_size,
-                depth=depth,
-                num_heads=num_heads,
-                mlp_ratio=mlp_ratio,
-                dropout=dropout,
-                max_temporal_positions=max_temporal_positions,
-            )
+        self.decoder = StreamingCausalOverlappingPatchDecoder(
+            latent_channels=latent_channels,
+            hidden_dim=self.hidden_dim,
+            num_colors=num_colors,
+            temporal_patch=temporal_patch,
+            latent_grid_size=self.latent_grid_size,
+            depth=depth,
+            num_heads=num_heads,
+            mlp_ratio=mlp_ratio,
+            dropout=dropout,
+            attention_window=self.decoder_attention_window,
+            temporal_position_encoding=self.temporal_position_encoding,
+            max_temporal_positions=self.max_temporal_positions,
+        )
 
         self.spatial_pos = nn.Parameter(torch.zeros(1, self.hidden_dim, 1, self.latent_height, self.latent_width))
-        self.temporal_pos = (
-            None
-            if architecture == "overlap-causal-stream"
-            else nn.Parameter(torch.zeros(1, self.hidden_dim, max_temporal_positions, 1, 1))
-        )
         nn.init.trunc_normal_(self.spatial_pos, std=0.02)
-        if self.temporal_pos is not None:
-            nn.init.trunc_normal_(self.temporal_pos, std=0.02)
 
     @staticmethod
     def kl_loss(mean: Tensor, logvar: Tensor) -> Tensor:
@@ -741,40 +546,13 @@ class VideoViTVAE(nn.Module):
         predictive_pad_key = f"{prefix}predictive_latent_pad"
         if predictive_pad_key not in state_dict:
             state_dict[predictive_pad_key] = self.predictive_latent_pad.detach().clone()
-        temporal_pos_key = f"{prefix}temporal_pos"
-        if self.temporal_pos is None:
-            state_dict.pop(temporal_pos_key, None)
+        state_dict.pop(f"{prefix}temporal_pos", None)
+        if self.temporal_position_encoding == "rope":
+            state_dict.pop(f"{prefix}encoder.temporal_pos", None)
+            state_dict.pop(f"{prefix}decoder.mixer.temporal_pos", None)
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
-
-    def _add_position(self, x: Tensor) -> Tensor:
-        _, _, frames, height, width = x.shape
-        if self.architecture == "overlap-causal-stream":
-            temporal_pos = x.new_zeros((1, self.hidden_dim, frames, 1, 1))
-        elif frames <= self.max_temporal_positions:
-            if self.temporal_pos is None:
-                raise RuntimeError("learned temporal position table is not available for this architecture")
-            temporal_pos = self.temporal_pos[:, :, :frames]
-        else:
-            if self.temporal_pos is None:
-                raise RuntimeError("learned temporal position table is not available for this architecture")
-            temporal_pos = F.interpolate(
-                self.temporal_pos.squeeze(-1).squeeze(-1),
-                size=frames,
-                mode="linear",
-                align_corners=False,
-            ).unsqueeze(-1).unsqueeze(-1)
-        if (height, width) == (self.latent_height, self.latent_width):
-            spatial_pos = self.spatial_pos
-        else:
-            spatial_pos = F.interpolate(
-                self.spatial_pos.squeeze(2),
-                size=(height, width),
-                mode="bicubic",
-                align_corners=False,
-            ).unsqueeze(2)
-        return x + temporal_pos.to(device=x.device, dtype=x.dtype) + spatial_pos.to(device=x.device, dtype=x.dtype)
 
     def _add_spatial_position(self, x: Tensor) -> Tensor:
         _, _, _, height, width = x.shape
@@ -788,21 +566,6 @@ class VideoViTVAE(nn.Module):
                 align_corners=False,
             ).unsqueeze(2)
         return x + spatial_pos.to(device=x.device, dtype=x.dtype)
-
-    def _encode_tokens(self, x: Tensor) -> Tensor:
-        if self.architecture == "overlap-causal-stream":
-            return self.encoder(x, start_frame=0)
-        batch_size, channels, frames, height, width = x.shape
-        tokens = x.permute(0, 2, 3, 4, 1).reshape(batch_size, frames * height * width, channels)
-        attn_mask = _make_temporal_causal_window_mask(
-            frames=frames,
-            height=height,
-            width=width,
-            window_size=self.encoder_attention_window,
-            device=x.device,
-        )
-        tokens = self.encoder(tokens, mask=attn_mask)
-        return tokens.reshape(batch_size, frames, height, width, channels).permute(0, 4, 1, 2, 3)
 
     def encode(self, video: Tensor) -> tuple[Tensor, Tensor]:
         assert video.shape[-2:] == (VIDEO_VAE_FRAME_HEIGHT, VIDEO_VAE_FRAME_WIDTH), (
@@ -821,12 +584,7 @@ class VideoViTVAE(nn.Module):
                 f"Patch embedding produced spatial grid {(x.shape[3], x.shape[4])}, "
                 f"expected {(self.patch_height, self.patch_width)}"
             )
-        if self.architecture == "original":
-            x = self._add_position(x)
-            x = self._encode_tokens(x)
-            mean, logvar = self.encoder_out(x).chunk(2, dim=1)
-            return mean, torch.clamp(logvar, min=-30.0, max=10.0)
-        x = self._add_position(x)
+        x = self._add_spatial_position(x)
         x = self.patch_mixer(x)
         x = self.patch_merge(x)
         if (x.shape[3], x.shape[4]) != (self.latent_height, self.latent_width):
@@ -834,15 +592,13 @@ class VideoViTVAE(nn.Module):
                 f"Patch merge produced spatial grid {(x.shape[3], x.shape[4])}, "
                 f"expected {(self.latent_height, self.latent_width)}"
             )
-        x = self._add_position(x)
-        x = self._encode_tokens(x)
+        x = self._add_spatial_position(x)
+        x = self.encoder(x, start_frame=0)
         mean, logvar = self.encoder_out(x).chunk(2, dim=1)
         return mean, torch.clamp(logvar, min=-30.0, max=10.0)
 
     def init_encode_stream_state(self) -> dict[str, object]:
-        if self.architecture == "overlap-causal-stream":
-            return {"features": None, "pending_video": None, "next_frame": 0}
-        return {"chunks": []}
+        return {"features": None, "pending_video": None, "next_frame": 0}
 
     def encode_stream(
         self,
@@ -853,16 +609,7 @@ class VideoViTVAE(nn.Module):
     ) -> tuple[Tensor, Tensor, dict[str, object]]:
         """Stream encoder chunks with bounded temporal state when supported."""
         state = self.init_encode_stream_state() if state is None else state
-        if self.architecture == "overlap-causal-stream":
-            return self._encode_stream_online(video, state, final=final)
-        chunks = list(state.get("chunks", []))
-        chunks.append(video)
-        if not final:
-            empty = video.new_empty((video.shape[0], self.latent_channels, 0, self.latent_height, self.latent_width))
-            return empty, empty, {"chunks": chunks}
-        full_video = torch.cat(chunks, dim=2)
-        mean, logvar = self.encode(full_video)
-        return mean, logvar, self.init_encode_stream_state()
+        return self._encode_stream_online(video, state, final=final)
 
     def _encode_stream_online(
         self,
@@ -957,11 +704,7 @@ class VideoViTVAE(nn.Module):
         return mean + std * torch.randn_like(std)
 
     def _latent_time_length(self, frames: int) -> int:
-        if frames <= 0:
-            raise ValueError("frames must be > 0")
-        if self.temporal_downsample == 1:
-            return (frames + 1) // 2
-        return frames
+        return _latent_time_length_for_frames(frames, temporal_downsample=self.temporal_downsample)
 
     def _frames_for_latent_time(self, latent_frames: int, *, max_frames: int) -> int:
         if latent_frames <= 0:
@@ -971,13 +714,7 @@ class VideoViTVAE(nn.Module):
         return min(max_frames, latent_frames)
 
     def decode(self, latents: Tensor, *, output_shape: tuple[int, int, int] | None = None) -> Tensor:
-        if self.architecture == "original":
-            x = self.decoder_in(latents)
-            x = self._add_position(x)
-            x = _apply_transformer_to_video_tokens(x, self.decoder)
-            x = self.decoder_out(x)
-        else:
-            x = self.decoder(latents)
+        x = self.decoder(latents)
         if output_shape is not None:
             output_frames, output_height, output_width = output_shape
             if x.shape[2] < output_frames or x.shape[3] < output_height or x.shape[4] < output_width:
@@ -988,8 +725,6 @@ class VideoViTVAE(nn.Module):
         return x
 
     def init_decode_stream_state(self) -> dict[str, object]:
-        if self.architecture != "overlap-causal-stream":
-            return {"chunks": []}
         return self.decoder.init_stream_state()
 
     def decode_stream(
@@ -1000,17 +735,6 @@ class VideoViTVAE(nn.Module):
         output_shape: tuple[int, int, int] | None = None,
         final: bool = False,
     ) -> tuple[Tensor, dict[str, object]]:
-        if self.architecture != "overlap-causal-stream":
-            state = self.init_decode_stream_state() if state is None else state
-            chunks = list(state.get("chunks", []))
-            chunks.append(latents)
-            if not final:
-                temporal_patch = 2 if self.temporal_downsample == 1 else 1
-                empty = latents.new_empty((latents.shape[0], self.num_colors, 0, VIDEO_VAE_FRAME_HEIGHT, VIDEO_VAE_FRAME_WIDTH))
-                return empty, {"chunks": chunks, "temporal_patch": temporal_patch}
-            logits = self.decode(torch.cat(chunks, dim=2), output_shape=output_shape)
-            return logits, self.init_decode_stream_state()
-
         logits, next_state = self.decoder.forward_stream(
             latents,
             self.decoder.init_stream_state() if state is None else state,

@@ -157,10 +157,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--num-workers", type=int, default=min(os.cpu_count() or 1, 16))
     parser.add_argument("--lr", type=float, default=2e-4)
-    parser.add_argument("--weight-decay", type=float, default=0.0005)
+    parser.add_argument("--weight-decay", type=float, default=0.001)
     add_optimizer_args(parser)
     parser.add_argument("--warmup-steps", type=int, default=2000, help="Linear warmup from 0 to --lr over this many steps (default: 2000)")
-    parser.add_argument("--kl-weight", type=float, default=1/(224**2), help="Weight for KL divergence loss term.")
+    parser.add_argument("--kl-weight", type=float, default=.5/(224**2), help="Weight for KL divergence loss term.")
     parser.add_argument(
         "--kl-free-bits",
         type=float,
@@ -198,7 +198,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dropout",
         type=float,
-        default=0.0,
+        default=0.001,
         help="Dropout probability used in model residual blocks.",
     )
     parser.add_argument(
@@ -333,13 +333,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--next-frame-weight",
         type=float,
-        default=1/(224**2),
+        default=.5/(224**2),
         help="Weight for next-frame latent prediction loss (0=disabled).",
     )
     parser.add_argument(
         "--temporal-smooth-weight",
         type=float,
-        default=1/(224**2),
+        default=.5/(224**2),
         help="Weight for temporal smoothness loss (0=disabled).",
     )
     parser.add_argument("--num-actions", type=int, default=42, help="Number of discrete actions for next-frame predictor embedding.")

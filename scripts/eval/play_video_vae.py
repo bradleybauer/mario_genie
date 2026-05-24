@@ -311,16 +311,18 @@ def _build_model(
         "dropout": float(model_config_value("dropout", config.get("dropout", 0.01))),
     }
     if model_type == "video_vit_vae":
+        clip_frames = int(model_config_value("clip_frames", config.get("clip_frames", 512)))
+        default_temporal_positions = (clip_frames + 1) // 2 if temporal_downsample == 1 else clip_frames
         return VideoViTVAE(
             **common_kwargs,
             hidden_dim=model_config_value("vit_hidden_dim", None),
             depth=int(model_config_value("vit_depth", 6)),
             num_heads=int(model_config_value("vit_heads", 8)),
             mlp_ratio=float(model_config_value("vit_mlp_ratio", 4.0)),
-            max_temporal_positions=int(model_config_value("vit_max_temporal_positions", 512)),
             encoder_attention_window=int(model_config_value("vit_encoder_attention_window", 16)),
             decoder_attention_window=model_config_value("vit_decoder_attention_window", None),
-            architecture=str(model_config_value("vit_architecture", "overlap-causal")),
+            temporal_position_encoding=str(model_config_value("vit_temporal_position_encoding", "rope")),
+            max_temporal_positions=int(model_config_value("vit_max_temporal_positions", default_temporal_positions)),
         )
     return VideoVAE(**common_kwargs)
 

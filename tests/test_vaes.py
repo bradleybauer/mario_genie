@@ -262,31 +262,11 @@ def test_video_vit_vae_latent_grid_size_14_preserves_video_shape() -> None:
     assert output.latents.shape == (1, 4, 4, 14, 14)
 
 
-def test_video_vit_vae_original_architecture_preserves_video_shape() -> None:
+def test_video_vit_vae_architecture_preserves_video_shape() -> None:
     model = VideoViTVAE(
         num_colors=8,
         base_channels=4,
         latent_channels=4,
-        architecture="original",
-        depth=1,
-        num_heads=4,
-    )
-    video = torch.randn(1, 8, 4, 224, 224)
-
-    output = model(video, sample_posterior=False)
-
-    assert output.logits.shape == video.shape
-    assert output.posterior_mean.shape == (1, 4, 4, 7, 7)
-    assert output.posterior_logvar.shape == (1, 4, 4, 7, 7)
-    assert output.latents.shape == (1, 4, 4, 7, 7)
-
-
-def test_video_vit_vae_overlap_causal_architecture_preserves_video_shape() -> None:
-    model = VideoViTVAE(
-        num_colors=8,
-        base_channels=4,
-        latent_channels=4,
-        architecture="overlap-causal",
         depth=1,
         num_heads=4,
     )
@@ -300,57 +280,59 @@ def test_video_vit_vae_overlap_causal_architecture_preserves_video_shape() -> No
     assert output.latents.shape == (1, 4, 2, 7, 7)
 
 
-def test_video_vit_vae_overlap_causal_decoder_does_not_see_future_latents() -> None:
+def test_video_vit_vae_has_fixed_streaming_architecture() -> None:
     model = VideoViTVAE(
         num_colors=8,
         base_channels=4,
         latent_channels=4,
-        architecture="overlap-causal",
-        depth=1,
-        num_heads=4,
-        dropout=0.0,
-    )
-    model.eval()
-    latents_a = torch.randn(1, 4, 4, 7, 7)
-    latents_b = latents_a.clone()
-    latents_b[:, :, 2:] = torch.randn_like(latents_b[:, :, 2:])
-
-    logits_a = model.decode(latents_a)
-    logits_b = model.decode(latents_b)
-
-    torch.testing.assert_close(logits_a[:, :, :2], logits_b[:, :, :2], rtol=1e-5, atol=1e-6)
-
-
-def test_video_vit_vae_overlap_causal_stream_architecture_preserves_video_shape() -> None:
-    model = VideoViTVAE(
-        num_colors=8,
-        base_channels=4,
-        latent_channels=4,
-        architecture="overlap-causal-stream",
         depth=1,
         num_heads=4,
     )
-    video = torch.randn(1, 8, 2, 224, 224)
 
-    output = model(video, sample_posterior=False)
-
-    assert output.logits.shape == video.shape
-    assert output.posterior_mean.shape == (1, 4, 2, 7, 7)
-    assert output.posterior_logvar.shape == (1, 4, 2, 7, 7)
-    assert output.latents.shape == (1, 4, 2, 7, 7)
+    assert model.architecture == "overlap-causal-stream"
 
 
-def test_video_vit_vae_overlap_causal_stream_has_no_unused_temporal_position_parameter() -> None:
+def test_video_vit_vae_uses_learned_temporal_positions_by_default() -> None:
     model = VideoViTVAE(
         num_colors=8,
         base_channels=4,
         latent_channels=4,
-        architecture="overlap-causal-stream",
         depth=1,
         num_heads=4,
+    )
+
+    parameter_names = dict(model.named_parameters())
+    assert model.temporal_position_encoding == "learned"
+    assert "encoder.temporal_pos" in parameter_names
+    assert "decoder.mixer.temporal_pos" in parameter_names
+
+
+def test_video_vit_vae_rope_has_no_learned_temporal_position_parameter() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        depth=1,
+        num_heads=4,
+        temporal_position_encoding="rope",
     )
 
     assert "temporal_pos" not in dict(model.named_parameters())
+
+
+def test_video_vit_vae_learned_temporal_positions_do_not_interpolate() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        depth=1,
+        num_heads=4,
+        max_temporal_positions=2,
+    )
+    video = torch.randn(1, 8, 3, 224, 224)
+
+    with pytest.raises(ValueError, match="learned temporal position table"):
+        model.encode(video)
 
 
 def test_video_vit_vae_overlap_causal_stream_encoder_matches_full_encode() -> None:
@@ -358,7 +340,6 @@ def test_video_vit_vae_overlap_causal_stream_encoder_matches_full_encode() -> No
         num_colors=8,
         base_channels=4,
         latent_channels=4,
-        architecture="overlap-causal-stream",
         depth=2,
         num_heads=4,
         dropout=0.0,
@@ -379,7 +360,6 @@ def test_video_vit_vae_overlap_causal_stream_decoder_matches_full_decode() -> No
         num_colors=8,
         base_channels=4,
         latent_channels=4,
-        architecture="overlap-causal-stream",
         depth=2,
         num_heads=4,
         dropout=0.0,
