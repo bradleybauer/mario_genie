@@ -13,7 +13,7 @@ project_root_str = str(PROJECT_ROOT)
 if project_root_str not in sys.path:
     sys.path.insert(0, project_root_str)
 
-from src.models.video_latent_dit_unified import VideoLatentDiTUnified
+from src.models.video_dit_unified import VideoLatentDiTUnified
 
 
 def _make_model(**kwargs) -> VideoLatentDiTUnified:
@@ -40,6 +40,12 @@ def test_unified_forward_output_shape() -> None:
     velocity = model(latents, actions, timesteps)
 
     assert velocity.shape == (batch, channels, 1, height, width)
+
+
+def test_unified_uses_diffusers_timestep_scale() -> None:
+    model = _make_model()
+
+    assert model.time_proj.scale == 1000.0
 
 
 def test_unified_rejects_scalar_action_timesteps() -> None:

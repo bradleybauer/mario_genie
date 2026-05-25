@@ -1,11 +1,3 @@
-"""Unified bidirectional video-latent DiT for flow-matching future prediction.
-
-Matrix-Game 3.0 style: history and noisy future tokens are concatenated
-into a single sequence and processed jointly via self-attention.  This
-removes the encoder-decoder information bottleneck at the cost of
-reprocessing history at every ODE step during inference.
-"""
-
 from __future__ import annotations
 
 import torch
@@ -16,6 +8,9 @@ from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from diffusers.models.modeling_utils import ModelMixin
 from einops import rearrange
 from torch import Tensor, nn
+
+
+DIFFUSERS_TIMESTEP_SCALE = 1000.0
 
 
 class AdaLayerNorm(nn.Module):
@@ -36,8 +31,75 @@ class AdaLayerNorm(nn.Module):
         return self.norm(x) * (1.0 + scale) + shift
 
 
-class UnifiedDiTBlock(nn.Module):
-    """Bidirectional block: all tokens (history + noisy future) share self-attention."""
+class DiffusersEncoderBlock(nn.Module):
+    """History encoder block built from Diffusers attention/MLP layers."""
+
+    def __init__(
+        self,
+        *,
+        d_model: int,
+        num_heads: int,
+        mlp_ratio: float = 4.0,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        if d_model % num_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads})")
+
+        head_dim = d_model // num_heads
+        hidden_dim = int(d_model * mlp_ratio)
+
+        self.norm1 = nn.LayerNorm(d_model)
+        self.self_attn = Attention(
+            query_dim=d_model,
+            heads=num_heads,
+            dim_head=head_dim,
+            dropout=dropout,
+            bias=True,
+            out_bias=True,
+            qk_norm="rms_norm",
+        )
+
+        self.norm2 = nn.LayerNorm(d_model)
+        self.action_cross_attn = Attention(
+            query_dim=d_model,
+            cross_attention_dim=d_model,
+            heads=num_heads,
+            dim_head=head_dim,
+            dropout=dropout,
+            bias=True,
+            out_bias=True,
+            qk_norm="rms_norm",
+        )
+
+        self.norm3 = nn.LayerNorm(d_model)
+        self.mlp = FeedForward(d_model, inner_dim=hidden_dim, dropout=dropout)
+
+    def forward(
+        self,
+        tokens: Tensor,
+        *,
+        action_tokens: Tensor,
+        action_cond_scale: Tensor | None = None,
+    ) -> Tensor:
+        h = self.norm1(tokens)
+        tokens = tokens + self.self_attn(h)
+
+        q = self.norm2(tokens)
+        action_update = self.action_cross_attn(
+            q,
+            encoder_hidden_states=action_tokens,
+        )
+        if action_cond_scale is not None:
+            action_update = action_update * action_cond_scale
+        tokens = tokens + action_update
+
+        tokens = tokens + self.mlp(self.norm3(tokens))
+        return tokens
+
+
+class DiffusersDecoderBlock(nn.Module):
+    """Future decoder block built from Diffusers attention/MLP layers."""
 
     def __init__(
         self,
@@ -62,11 +124,10 @@ class UnifiedDiTBlock(nn.Module):
             dropout=dropout,
             bias=True,
             out_bias=True,
-            qk_norm="rms_norm",
         )
 
         self.norm2 = nn.LayerNorm(d_model)
-        self.action_cross_attn = Attention(
+        self.history_cross_attn = Attention(
             query_dim=d_model,
             cross_attention_dim=d_model,
             heads=num_heads,
@@ -77,13 +138,25 @@ class UnifiedDiTBlock(nn.Module):
             qk_norm="rms_norm",
         )
 
-        self.norm3 = AdaLayerNorm(d_model)
+        self.norm3 = nn.LayerNorm(d_model)
+        self.action_cross_attn = Attention(
+            query_dim=d_model,
+            cross_attention_dim=d_model,
+            heads=num_heads,
+            dim_head=head_dim,
+            dropout=dropout,
+            bias=True,
+            out_bias=True,
+        )
+
+        self.norm4 = AdaLayerNorm(d_model)
         self.mlp = FeedForward(d_model, inner_dim=hidden_dim, dropout=dropout)
 
     def forward(
         self,
         tokens: Tensor,
         *,
+        encoded_history: Tensor,
         action_tokens: Tensor,
         cond: Tensor,
         action_cond_scale: Tensor | None = None,
@@ -92,6 +165,12 @@ class UnifiedDiTBlock(nn.Module):
         tokens = tokens + self.self_attn(h)
 
         q = self.norm2(tokens)
+        tokens = tokens + self.history_cross_attn(
+            q,
+            encoder_hidden_states=encoded_history,
+        )
+
+        q = self.norm3(tokens)
         action_update = self.action_cross_attn(
             q,
             encoder_hidden_states=action_tokens,
@@ -100,17 +179,12 @@ class UnifiedDiTBlock(nn.Module):
             action_update = action_update * action_cond_scale
         tokens = tokens + action_update
 
-        tokens = tokens + self.mlp(self.norm3(tokens, cond))
+        tokens = tokens + self.mlp(self.norm4(tokens, cond))
         return tokens
 
 
-class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
-    """Unified bidirectional video-latent DiT for flow-matching future prediction.
-
-    History and noisy future tokens are concatenated and processed jointly
-    through a single stack of self-attention blocks.  The loss target covers
-    only the future portion of the output.
-    """
+class VideoLatentDiTDiffusers(ModelMixin, ConfigMixin):
+    """Diffusers-native video-latent DiT for flow-matching future prediction."""
 
     @register_to_config
     def __init__(
@@ -122,7 +196,8 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
         action_dim: int = 32,
         action_values: list[int] | None = None,
         d_model: int = 512,
-        num_layers: int = 6,
+        num_encoder_layers: int = 6,
+        num_decoder_layers: int = 6,
         num_heads: int = 8,
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
@@ -183,6 +258,7 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
             num_channels=d_model,
             flip_sin_to_cos=False,
             downscale_freq_shift=0.0,
+            scale=DIFFUSERS_TIMESTEP_SCALE,
         )
         self.time_embedding = TimestepEmbedding(
             in_channels=d_model,
@@ -190,15 +266,27 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
             act_fn="silu",
         )
 
-        self.blocks = nn.ModuleList(
+        self.encoder_blocks = nn.ModuleList(
             [
-                UnifiedDiTBlock(
+                DiffusersEncoderBlock(
                     d_model=d_model,
                     num_heads=num_heads,
                     mlp_ratio=mlp_ratio,
                     dropout=dropout,
                 )
-                for _ in range(num_layers)
+                for _ in range(num_encoder_layers)
+            ]
+        )
+
+        self.decoder_blocks = nn.ModuleList(
+            [
+                DiffusersDecoderBlock(
+                    d_model=d_model,
+                    num_heads=num_heads,
+                    mlp_ratio=mlp_ratio,
+                    dropout=dropout,
+                )
+                for _ in range(num_decoder_layers)
             ]
         )
 
@@ -208,9 +296,7 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
         nn.init.zeros_(self.final_mod.bias)
 
     @staticmethod
-    def _spatial_coords(
-        height: int, width: int, *, device: torch.device, dtype: torch.dtype
-    ) -> Tensor:
+    def _spatial_coords(height: int, width: int, *, device: torch.device, dtype: torch.dtype) -> Tensor:
         ys = torch.linspace(-1.0, 1.0, height, device=device, dtype=dtype)
         xs = torch.linspace(-1.0, 1.0, width, device=device, dtype=dtype)
         grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
@@ -271,52 +357,121 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
                 f"but got min={int(actions.min())}, max={int(actions.max())}"
             )
 
-    def forward(
+    def _infer_context_latents_from_history(
         self,
-        latents: Tensor,
-        actions: Tensor,
-        timesteps: Tensor,
+        encoded_history: Tensor,
+        *,
+        batch_size: int,
+        height: int,
+        width: int,
+    ) -> int:
+        if encoded_history.ndim != 3:
+            raise ValueError(
+                f"Expected encoded_history (B, tokens, D), got {tuple(encoded_history.shape)}"
+            )
+        if encoded_history.shape[0] != batch_size:
+            raise ValueError(f"Expected encoded_history batch size {batch_size}, got {encoded_history.shape[0]}")
+        if encoded_history.shape[2] != self.d_model:
+            raise ValueError(f"Expected encoded_history width {self.d_model}, got {encoded_history.shape[2]}")
+
+        tokens_per_latent = height * width
+        history_tokens = encoded_history.shape[1]
+        if history_tokens % tokens_per_latent != 0:
+            raise ValueError(
+                f"encoded_history token count {history_tokens} is not divisible by spatial size {tokens_per_latent}"
+            )
+        context_latents = history_tokens // tokens_per_latent
+        if context_latents < 1:
+            raise ValueError("encoded_history must contain at least one history latent")
+        return context_latents
+
+    def encode_history(
+        self,
+        history_latents: Tensor,
+        history_actions: Tensor,
         action_cond_scale: Tensor | float | None = None,
     ) -> Tensor:
-        """Forward pass through the unified bidirectional DiT.
+        if history_latents.ndim != 5:
+            raise ValueError(
+                f"Expected history_latents (B, C, T, H, W), got {tuple(history_latents.shape)}"
+            )
+        batch, channels, context_latents, height, width = history_latents.shape
+        if channels != self.latent_channels:
+            raise ValueError(f"Expected {self.latent_channels} latent channels, got {channels}")
+        if history_actions.shape != (batch, context_latents, self.action_frame_count):
+            raise ValueError(
+                f"history_actions must be (B={batch}, context_latents={context_latents}, "
+                f"action_frame_count={self.action_frame_count}), "
+                f"got {tuple(history_actions.shape)}"
+            )
+        if context_latents > self.max_latents:
+            raise ValueError(f"context_latents ({context_latents}) exceeds max_latents ({self.max_latents})")
 
-        Parameters
-        ----------
-        latents:
-            ``(B, C, T, H, W)`` — concatenation of clean history and noisy
-            future latents along the temporal dimension.
-        actions:
-            ``(B, T, action_frame_count)`` — grouped frame action indices for all ``T`` latent timesteps.
-        timesteps:
-            ``(B,)`` — diffusion timestep for the future portion.
+        self._validate_actions(history_actions)
+        cond_scale = self._prepare_action_cond_scale(
+            action_cond_scale,
+            batch_size=batch,
+            device=history_latents.device,
+            dtype=history_latents.dtype,
+        )
 
-        Returns
-        -------
-        Tensor of shape ``(B, C, 1, H, W)`` — velocity prediction for the
-        single future latent.
-        """
-        if latents.ndim != 5:
-            raise ValueError(f"Expected latents (B, C, T, H, W), got {tuple(latents.shape)}")
-        if actions.ndim != 3:
-            raise ValueError(f"Expected actions (B, T, action_frame_count), got {tuple(actions.shape)}")
+        tokens = rearrange(history_latents, "b c t h w -> b (h w t) c")
+        tokens = self.input_proj(tokens)
+        tokens = tokens + self._positional_encoding(
+            height,
+            width,
+            start_latent=0,
+            num_latents=context_latents,
+            device=history_latents.device,
+            dtype=tokens.dtype,
+        )
 
-        batch, channels, total_latents, height, width = latents.shape
+        action_tokens = self._encode_actions(history_actions, dtype=tokens.dtype)
+
+        for block in self.encoder_blocks:
+            tokens = block(
+                tokens,
+                action_tokens=action_tokens,
+                action_cond_scale=cond_scale,
+            )
+
+        return tokens
+
+    def decode_future(
+        self,
+        noisy_future: Tensor,
+        actions: Tensor,
+        timesteps: Tensor,
+        encoded_history: Tensor,
+        action_cond_scale: Tensor | float | None = None,
+    ) -> Tensor:
+        if noisy_future.ndim != 5:
+            raise ValueError(
+                f"Expected noisy_future (B, C, future_latents, H, W), got {tuple(noisy_future.shape)}"
+            )
+        batch, channels, future_latents, height, width = noisy_future.shape
 
         if channels != self.latent_channels:
             raise ValueError(f"Expected {self.latent_channels} latent channels, got {channels}")
-        if total_latents < 2:
+        if future_latents != 1:
             raise ValueError(
-                f"Unified DiT expects at least one history latent and one future latent, got {total_latents}"
+                f"Diffusers DiT expects exactly one future latent per decode: got {future_latents}"
             )
+        context_latents = self._infer_context_latents_from_history(
+            encoded_history,
+            batch_size=batch,
+            height=height,
+            width=width,
+        )
+        total_latents = context_latents + 1
         if actions.shape != (batch, total_latents, self.action_frame_count):
             raise ValueError(
-                f"actions must be (B={batch}, T={total_latents}, "
-                f"action_frame_count={self.action_frame_count}), got {tuple(actions.shape)}"
+                f"actions must be (B={batch}, context+future={total_latents}, "
+                f"action_frame_count={self.action_frame_count}), "
+                f"got {tuple(actions.shape)}"
             )
         if total_latents > self.max_latents:
-            raise ValueError(
-                f"total_latents ({total_latents}) exceeds max_latents ({self.max_latents})"
-            )
+            raise ValueError(f"total_latents ({total_latents}) exceeds max_latents ({self.max_latents})")
 
         if timesteps.ndim == 0:
             timesteps = timesteps.unsqueeze(0)
@@ -331,47 +486,81 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
         cond_scale = self._prepare_action_cond_scale(
             action_cond_scale,
             batch_size=batch,
-            device=latents.device,
-            dtype=latents.dtype,
+            device=noisy_future.device,
+            dtype=noisy_future.dtype,
         )
 
-        # Project all latents (history + noisy future) into token space.
-        tokens = rearrange(latents, "b c t h w -> b (h w t) c")
+        tokens = rearrange(noisy_future, "b c t h w -> b (h w t) c")
         tokens = self.input_proj(tokens)
         tokens = tokens + self._positional_encoding(
             height,
             width,
-            start_latent=0,
-            num_latents=total_latents,
-            device=latents.device,
+            start_latent=context_latents,
+            num_latents=future_latents,
+            device=noisy_future.device,
             dtype=tokens.dtype,
         )
 
-        # Action tokens for all timesteps.
         action_tokens = self._encode_actions(actions, dtype=tokens.dtype)
 
-        # Timestep conditioning.
-        t_proj = self.time_proj(timesteps.float()).to(
-            device=latents.device, dtype=tokens.dtype
-        )
+        t_proj = self.time_proj(timesteps.float()).to(device=noisy_future.device, dtype=tokens.dtype)
         cond = self.time_embedding(t_proj).to(dtype=tokens.dtype)
 
-        # Process all tokens jointly through the unified stack.
-        for block in self.blocks:
+        for block in self.decoder_blocks:
             tokens = block(
                 tokens,
+                encoded_history=encoded_history,
                 action_tokens=action_tokens,
                 cond=cond,
                 action_cond_scale=cond_scale,
             )
 
-        # Final modulated norm + output projection.
         tokens = self.final_norm(tokens)
         shift_scale = self.final_mod(cond).unsqueeze(1)
         shift, scale = shift_scale.chunk(2, dim=-1)
         tokens = tokens * (1.0 + scale) + shift
-        pred = self.output_proj(tokens)
 
-        # Reshape back and return only the future portion.
-        pred = rearrange(pred, "b (h w t) c -> b c t h w", h=height, w=width, t=total_latents)
-        return pred[:, :, -1:]
+        pred = self.output_proj(tokens)
+        return rearrange(pred, "b (h w t) c -> b c t h w", h=height, w=width, t=future_latents)
+
+    def forward(
+        self,
+        latents: Tensor,
+        actions: Tensor,
+        timesteps: Tensor,
+        action_cond_scale: Tensor | float | None = None,
+    ) -> Tensor:
+        if latents.ndim != 5:
+            raise ValueError(f"Expected latents (B, C, T, H, W), got {tuple(latents.shape)}")
+        if actions.ndim != 3:
+            raise ValueError(f"Expected actions (B, T, action_frame_count), got {tuple(actions.shape)}")
+        batch, channels, total_latents, _, _ = latents.shape
+        if channels != self.latent_channels:
+            raise ValueError(f"Expected {self.latent_channels} latent channels, got {channels}")
+        if total_latents < 2:
+            raise ValueError(
+                f"Diffusers DiT expects at least one history latent and one future latent, got {total_latents}"
+            )
+        if total_latents > self.max_latents:
+            raise ValueError(f"total_latents ({total_latents}) exceeds max_latents ({self.max_latents})")
+        if actions.shape != (batch, total_latents, self.action_frame_count):
+            raise ValueError(
+                f"actions must be (B={batch}, T={total_latents}, "
+                f"action_frame_count={self.action_frame_count}), got {tuple(actions.shape)}"
+            )
+
+        clean_history = latents[:, :, :-1]
+        noisy_future = latents[:, :, -1:]
+
+        encoded_history = self.encode_history(
+            clean_history,
+            actions[:, :-1],
+            action_cond_scale=action_cond_scale,
+        )
+        return self.decode_future(
+            noisy_future,
+            actions,
+            timesteps,
+            encoded_history,
+            action_cond_scale=action_cond_scale,
+        )

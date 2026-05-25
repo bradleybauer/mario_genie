@@ -40,8 +40,8 @@ from src.models.latent_utils import (
     load_latent_stats_path,
     load_video_vae,
 )
-from src.models.video_latent_dit_diffusers import VideoLatentDiTDiffusers
-from src.models.video_latent_dit_unified import VideoLatentDiTUnified
+from src.models.video_dit import VideoLatentDiTDiffusers
+from src.models.video_dit_unified import VideoLatentDiTUnified
 from src.models.video_vae import VideoVAE
 from src.path_utils import resolve_workspace_path
 from src.data.video_frames import CANONICAL_FRAME_HEIGHT, CANONICAL_FRAME_WIDTH

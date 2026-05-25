@@ -1,16 +1,28 @@
 # Todo / Research Notes
-
-need to make action shifting correct during data recording... basically, a to jump should be paired with the first frame where mario moves up, i believe this is correct since moving left or right definitely should be that way and making the change that fixes jump also fixes the left right pairings to be correct as well.
+dit
+    looped tf
+    cfg
+    unified vs not
+    vae space
+    scaled up training
+video vae
+    rank samples
+    temporal downsampling
+    predictive aux loss
+    vit vs conv
+    composting
+    scaling up?
+    still havent trained to convergence
+        feel like it's not worth before doing somethign with curriculum?
+ram vae
+    ?
+audio vae
+    ?
+general
+    nas
+    chkpt resume works?
 
 I bet increasing focal gamma raises the max kl weight i can use while still fitting the dataset with high accuracy
-
-reconstruction max at each latent res as a baseline
-compare all previous runs recon accuracy
-understand what the b200 run latents look like
-base line recon maxed vit
-another big regularized run with predictive recons and other options turned on
-
-
 
 layered compositor VAE: decode background layer, sprite/foreground layer, alpha/depth mask, then composite; add foreground-mask sparsity so small moving objects do not smear into the background representation. maybe gan discriminate the layers? layers should be temporally stable, mutually exclusive, and realistic.
 

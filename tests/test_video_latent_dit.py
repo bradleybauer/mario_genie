@@ -13,7 +13,7 @@ project_root_str = str(PROJECT_ROOT)
 if project_root_str not in sys.path:
     sys.path.insert(0, project_root_str)
 
-from src.models.video_latent_dit_diffusers import VideoLatentDiTDiffusers
+from src.models.video_dit import VideoLatentDiTDiffusers
 
 
 def _make_model(**kwargs) -> VideoLatentDiTDiffusers:
@@ -52,6 +52,12 @@ def test_forward_single_timestep_broadcasts() -> None:
     velocity = model(noisy_latents, actions, torch.tensor([0.5]))
 
     assert velocity.shape == (B, 4, fut, 3, 3)
+
+
+def test_uses_diffusers_timestep_scale() -> None:
+    model = _make_model()
+
+    assert model.time_proj.scale == 1000.0
 
 
 def test_encode_decode_matches_forward() -> None:

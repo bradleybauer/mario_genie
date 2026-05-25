@@ -62,7 +62,17 @@ def load_metrics(checkpoint: str, strict: bool = True) -> tuple[list[dict], dict
 
 
 HW_METRICS = {"gpu_mem_pct", "samples_per_sec", "steps_per_sec", "throughput_mb_per_sec"}
-ALWAYS_SKIP = {"type", "step", "frame_size", "elapsed_s", "error_buffer_size"}
+ALWAYS_SKIP = {
+    "type",
+    "step",
+    "frame_size",
+    "elapsed_s",
+    "error_buffer_size",
+    "aux_loss_scale",
+    "kl_free_bits",
+    "sprite_mask_loss_weight",
+    "raw_kl_loss",
+}
 LOG_SCALE_PATTERNS = {"loss", "kl", "grad_norm"}
 MODEL_COLOR_PALETTE = list(plt.get_cmap("tab20").colors)
 COMPARE_COLOR_PALETTE = list(plt.get_cmap("tab10").colors)

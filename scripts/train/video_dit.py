@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""Train VideoLatentDiTUnified (bidirectional, Matrix-Game style) with Accelerate.
-
-Same training flow as the encoder-decoder DiT trainer, but uses a unified
-bidirectional architecture where history and noisy future tokens are processed
-jointly in a single self-attention stack.
+"""Train VideoLatentDiT (Diffusers backend) with Accelerate.
 
 - Accelerator replaces manual torch.autocast / GradScaler boilerplate.
     Pass --mixed-precision bf16 (default), fp16, or no.
 - Single .pt checkpoint files (best.pt / latest.pt) containing model,
-    optimizer, scheduler, and metadata.
-- Optional shifted logit-normal timestep sampler (--timestep-sampler logit_normal).
+    optimizer, scheduler, and metadata — matching the video VAE convention.
+- Optional shifted logit-normal timestep sampler (--timestep-sampler logit_normal)
+    concentrates training on mid-range noise levels, which improves sample quality.
 """
 
 from __future__ import annotations
@@ -23,7 +20,6 @@ import random
 import sys
 import time
 from collections import deque
-from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -47,14 +43,14 @@ from src.data.normalized_dataset import load_palette_tensor
 from src.models.latent_utils import (
     FLOW_SAMPLERS,
     LatentNormalization,
-    integrate_flow_ode,
+    denoise_future_segment as _denoise_future_segment,
     is_readable as _is_readable,
     load_json as _load_json,
     load_latent_normalization,
     load_latent_stats_path as _load_latent_stats_path,
     load_video_vae,
 )
-from src.models.video_latent_dit_unified import VideoLatentDiTUnified
+from src.models.video_dit import VideoLatentDiTDiffusers
 from src.path_utils import resolve_workspace_path
 from src.system_info import collect_system_info, print_system_info
 from src.training.trainer_common import (
@@ -82,7 +78,6 @@ from src.training.training_utils import (
     save_json,
     save_metrics_json,
     split_train_eval_dataset,
-    unwrap_model,
 )
 
 console = Console()
@@ -98,7 +93,10 @@ class UniformTimestepSampler:
 
 
 class LogitNormalTimestepSampler:
-    """Shifted logit-normal sampler that concentrates on mid-range noise levels."""
+    """Shifted logit-normal sampler that concentrates on mid-range noise levels.
+
+    Ported from LTX-2/packages/ltx-trainer/src/ltx_trainer/timestep_samplers.py.
+    """
 
     def __init__(self, std: float = 1.0, eps: float = 1e-3, uniform_prob: float = 0.1) -> None:
         self.std = std
@@ -127,7 +125,7 @@ class LogitNormalTimestepSampler:
 # ---------------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train unified bidirectional VideoLatentDiT with Accelerate.")
+    parser = argparse.ArgumentParser(description="Train VideoLatentDiT with Accelerate.")
     parser.add_argument("--data-dir", type=str, default=None)
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default=None)
@@ -140,7 +138,7 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--max-steps", type=int, required=True)
     parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--weight-decay", type=float, default=0.001)
     add_optimizer_args(parser)
     parser.add_argument("--warmup-steps", type=int, default=1000)
 
@@ -150,14 +148,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-interval", type=int, default=2000)
     parser.add_argument("--checkpoint-interval", type=int, default=1000)
 
-    parser.add_argument("--d-model", type=int, default=256)
+    parser.add_argument("--d-model", type=int, default=384)
     parser.add_argument("--action-dim", type=int, default=32)
-    parser.add_argument("--num-layers", type=int, default=6)
-    parser.add_argument("--num-heads", type=int, default=4)
+    parser.add_argument("--num-layers", type=int, default=8, help="Sets encoder and decoder layers to half this value each.")
+    parser.add_argument("--num-encoder-layers", type=int, default=None)
+    parser.add_argument("--num-decoder-layers", type=int, default=None)
+    parser.add_argument("--num-heads", type=int, default=8)
     parser.add_argument("--mlp-ratio", type=float, default=4.0)
     parser.add_argument("--dropout", type=float, default=0.0)
 
-    parser.add_argument("--flow-loss", type=str, choices=["mse", "huber"], default="huber")
+    parser.add_argument("--flow-loss", type=str, choices=["mse", "huber"], default="mse")
     parser.add_argument("--huber-delta", type=float, default=0.03)
     parser.add_argument("--grad-clip", type=float, default=10.0)
     parser.add_argument(
@@ -174,23 +174,23 @@ def parse_args() -> argparse.Namespace:
         "--error-buffer-size", type=int, default=1024,
         help="Residual clips retained for history perturbation.",
     )
-    parser.add_argument("--error-inject-prob", type=float, default=0.2)
+    parser.add_argument("--error-inject-prob", type=float, default=0.0)
     parser.add_argument("--error-inject-scale", type=float, default=0.05)
     parser.add_argument("--error-inject-start-step", type=int, default=2000)
     parser.add_argument("--error-buffer-clip", type=float, default=3.0)
 
-    parser.add_argument("--preview-ode-steps", type=int, default=64)
+    parser.add_argument("--preview-ode-steps", type=int, default=8)
     parser.add_argument(
         "--preview-ode-sampler",
         type=str,
         choices=FLOW_SAMPLERS,
-        default="heun",
+        default="euler",
         help="Flow ODE sampler used for autoregressive rollout previews.",
     )
     parser.add_argument(
         "--preview-action-cfg-scale",
         type=float,
-        default=2.0,
+        default=1.0,
         help="Action CFG scale used for autoregressive rollout previews.",
     )
     parser.add_argument("--preview-interval", type=int, default=None,
@@ -198,16 +198,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--preview-rollout-latents", type=int, default=64,
                         help="Total latents to generate via autoregressive rollout.")
 
-    parser.add_argument(
-        "--gradient-accumulation-steps",
-        type=int,
-        default=1,
-        help="Number of micro-batches to accumulate before each optimizer step.",
-    )
     parser.add_argument("--mixed-precision", type=str, default="bf16",
                         choices=["no", "fp16", "bf16"],
                         help="Mixed precision mode passed to Accelerator.")
-    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--compile", action="store_true", default=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume-from", type=str, default=None)
 
@@ -215,14 +209,20 @@ def parse_args() -> argparse.Namespace:
 
     if args.context_latents < 1:
         parser.error("--context-latents must be >= 1")
-    if args.gradient_accumulation_steps < 1:
-        parser.error("--gradient-accumulation-steps must be >= 1")
     if not (0.0 <= args.action_cfg_drop_prob <= 1.0):
         parser.error("--action-cfg-drop-prob must be in [0, 1]")
     if args.preview_action_cfg_scale < 0.0:
         parser.error("--preview-action-cfg-scale must be >= 0")
-    if args.num_layers <= 0:
-        parser.error("--num-layers must be > 0")
+
+    default_half = (args.num_layers // 2)
+    if args.num_encoder_layers is None:
+        args.num_encoder_layers = default_half
+    if args.num_decoder_layers is None:
+        args.num_decoder_layers = default_half
+    if args.num_encoder_layers <= 0:
+        parser.error("--num-encoder-layers must be > 0")
+    if args.num_decoder_layers <= 0:
+        parser.error("--num-decoder-layers must be > 0")
 
     return args
 
@@ -288,12 +288,12 @@ def compute_flow_loss(
     return F.smooth_l1_loss(pred, target, beta=huber_delta)
 
 
-def build_unified_dit(*, model_config: dict) -> torch.nn.Module:
-    return VideoLatentDiTUnified(**model_config)
+def build_video_latent_dit(*, model_config: dict) -> torch.nn.Module:
+    return VideoLatentDiTDiffusers(**model_config)
 
 
 # ---------------------------------------------------------------------------
-# Residual error buffer
+# Residual error buffer (unchanged from original)
 # ---------------------------------------------------------------------------
 
 class ResidualErrorBuffer:
@@ -338,7 +338,7 @@ class ResidualErrorBuffer:
 
 
 # ---------------------------------------------------------------------------
-# Checkpoint save / load
+# Checkpoint save / load (safetensors + JSON config)
 # ---------------------------------------------------------------------------
 
 def save_training_state(
@@ -366,48 +366,8 @@ def save_training_state(
 
 
 # ---------------------------------------------------------------------------
-# Inference utilities (unified — no cached encoding)
+# Inference utilities
 # ---------------------------------------------------------------------------
-
-def denoise_future_segment_unified(
-    model: torch.nn.Module,
-    *,
-    history_latents: torch.Tensor,
-    actions: torch.Tensor,
-    ode_steps: int,
-    ode_sampler: str = "heun",
-    action_cfg_scale: float = 1.0,
-    autocast_ctx=nullcontext,
-) -> torch.Tensor:
-    """Denoise one future latent via explicit flow ODE integration.
-
-    Unlike the encoder-decoder variant, history is reprocessed at every ODE
-    step since the unified model has no separate encoding pass.
-    """
-    batch, channels, _, height, width = history_latents.shape
-    future = torch.randn(
-        batch, channels, 1, height, width,
-        device=history_latents.device, dtype=history_latents.dtype,
-    )
-
-    def velocity_fn(current_future: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        model_input = torch.cat((history_latents, current_future), dim=2)
-        with autocast_ctx():
-            velocity_cond = model(model_input, actions, t, action_cond_scale=1.0)
-            if math.isclose(float(action_cfg_scale), 1.0):
-                return velocity_cond
-            velocity_uncond = model(model_input, actions, t, action_cond_scale=0.0)
-            return velocity_uncond + float(action_cfg_scale) * (
-                velocity_cond - velocity_uncond
-            )
-
-    return integrate_flow_ode(
-        future,
-        ode_steps=ode_steps,
-        velocity_fn=velocity_fn,
-        sampler=ode_sampler,
-    )
-
 
 def denoise_future_segment(
     model: torch.nn.Module,
@@ -419,7 +379,7 @@ def denoise_future_segment(
     action_cfg_scale: float = 1.0,
     accelerator: Accelerator,
 ) -> torch.Tensor:
-    return denoise_future_segment_unified(
+    return _denoise_future_segment(
         accelerator.unwrap_model(model),
         history_latents=history_latents,
         actions=actions,
@@ -443,7 +403,13 @@ def autoregressive_rollout(
     action_cfg_scale: float = 1.0,
     accelerator: Accelerator,
 ) -> torch.Tensor:
-    """Autoregressively roll out latent timesteps."""
+    """Autoregressively roll out latent timesteps.
+
+    *seed_latents* provides the initial ``context_latents`` of real data.
+    At each step, the last ``context_latents`` generated latents become the
+    new history and one future latent is predicted via ODE integration.
+    *all_actions* must cover ``total_latents``.
+    """
     generated = seed_latents  # (B, C, context_latents, H, W)
     while generated.shape[2] < total_latents:
         generated_latent_count = generated.shape[2]
@@ -483,11 +449,16 @@ def save_rollout_preview(
     frames_pred: torch.Tensor,
     palette: torch.Tensor,
 ) -> None:
-    """Save a rollout preview: GT (left column) and prediction (right column)."""
+    """Save a rollout preview: GT (left column) and prediction (right column).
+
+    Each row shows one predicted timestep with ground truth on the left and
+    the model's prediction on the right.  GT timesteps beyond the available
+    length are rendered as dark-gray placeholders.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     pal = (palette.detach().cpu().clamp(0, 1).numpy() * 255).astype(np.uint8)
-    gt = pal[frames_gt.cpu().numpy()]
-    pred = pal[frames_pred.cpu().numpy()]
+    gt = pal[frames_gt.cpu().numpy()]        # (T_gt, H, W, 3)
+    pred = pal[frames_pred.cpu().numpy()]    # (T, H, W, 3)
     T = pred.shape[0]
     T_gt = gt.shape[0]
     H, W = pred.shape[1], pred.shape[2]
@@ -511,11 +482,14 @@ def evaluate(
     device: torch.device,
     context_latents: int,
     accelerator: Accelerator,
+    default_action_index: int,
     loss_type: str,
     huber_delta: float,
     latent_normalization: LatentNormalization | None,
     t_sampler: UniformTimestepSampler | LogitNormalTimestepSampler,
 ) -> dict[str, float]:
+    # Unwrap to avoid DDP collective ops (broadcast_buffers) that would
+    # deadlock when only rank 0 runs evaluation.
     raw_model = accelerator.unwrap_model(model)
     raw_model.eval()
     flow_losses: list[float] = []
@@ -531,7 +505,7 @@ def evaluate(
             future = latents[:, :, context_latents:]
             if future.shape[2] != 1:
                 raise ValueError(
-                    f"Unified evaluation expects one future latent, got {future.shape[2]}"
+                    f"Diffusers evaluation expects one future latent, got {future.shape[2]}"
                 )
             noisy_future, v_target, t, eps = sample_flow_target(future, t_sampler)
             model_input = torch.cat((history, noisy_future), dim=2)
@@ -565,15 +539,14 @@ def main() -> None:
         output_dir=args.output_dir,
         resume_from=args.resume_from,
         run_name=args.run_name,
-        default_prefix="unified_dit",
-        resume_parent=False,
+        default_prefix="video_latent_dit",
     )
     output_dir.mkdir(parents=True, exist_ok=True)
 
     runtime = create_accelerator_runtime(
         output_dir=output_dir,
         mixed_precision=args.mixed_precision,
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        gradient_accumulation_steps=1,
     )
     accelerator = runtime.accelerator
     device = accelerator.device
@@ -747,8 +720,9 @@ def main() -> None:
         if action_values_meta is not None
         else list(range(num_actions))
     )
+    default_action_index = int({v: i for i, v in enumerate(action_values)}.get(0, 0))
     if accelerator.is_main_process:
-        console.print(f"[actions] num_actions={num_actions}")
+        console.print(f"[actions] num_actions={num_actions} default_index={default_action_index}")
         console.print(f"[actions] action_frame_count={action_frame_count}")
 
     # ------------------------------------------------------------------
@@ -761,19 +735,24 @@ def main() -> None:
         action_dim=args.action_dim,
         action_values=action_values,
         d_model=args.d_model,
-        num_layers=args.num_layers,
+        num_encoder_layers=args.num_encoder_layers,
+        num_decoder_layers=args.num_decoder_layers,
         num_heads=args.num_heads,
         mlp_ratio=args.mlp_ratio,
         dropout=args.dropout,
         max_latents=clip_latent_count,
     )
-    model: torch.nn.Module = build_unified_dit(model_config=model_config).to(device)
+    model: torch.nn.Module = build_video_latent_dit(model_config=model_config).to(device)
     diffusers_version = str(diffusers.__version__)
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     if accelerator.is_main_process:
-        console.print(f"[model] unified bidirectional DiT, diffusers={diffusers_version}")
+        console.print(f"[model] backend=diffusers diffusers={diffusers_version}")
         console.print(f"[model] {num_params:,} trainable parameters")
 
+    # Compilation strategy:
+    # - Single-GPU: compile here before accelerator.prepare().
+    # - Multi-GPU: skip manual compile; use `accelerate launch --dynamo_backend inductor`
+    #   which applies torch.compile during accelerator.prepare() in the correct DDP order.
     do_compile = args.compile and accelerator.num_processes == 1
     if args.compile and accelerator.num_processes > 1 and accelerator.is_main_process:
         console.print(
@@ -809,6 +788,10 @@ def main() -> None:
     # ------------------------------------------------------------------
     model, optimizer, train_loader = accelerator.prepare(model, optimizer, train_loader)
 
+    # Disable buffer broadcasting — the only buffer (action_bit_lut) is a
+    # constant lookup table identical on every rank.  DDP broadcasts buffers
+    # on each forward pass, which causes NCCL deadlocks when rank-0-only
+    # code (eval/checkpoint) runs between forward calls.
     if hasattr(model, "broadcast_buffers"):
         model.broadcast_buffers = False
 
@@ -852,7 +835,7 @@ def main() -> None:
     # Save training config
     # ------------------------------------------------------------------
     config = build_trainer_config(
-        model_name="unified_dit",
+        model_name="video_latent_dit",
         args=args,
         device=device,
         mixed_precision=args.mixed_precision,
@@ -865,7 +848,6 @@ def main() -> None:
             "action_frame_count": int(action_frame_count),
             "clip_latents": int(clip_latent_count),
             "context_latents": int(args.context_latents),
-            "future_latents_per_step": 1,
             "frame_height": int(latent_frame_height) if latent_frame_height > 0 else None,
             "frame_width": int(latent_frame_width) if latent_frame_width > 0 else None,
             "source_frame_height": int(latent_source_height) if latent_source_height > 0 else None,
@@ -891,13 +873,23 @@ def main() -> None:
     # ------------------------------------------------------------------
     def _component_gnorms(raw_model: torch.nn.Module) -> dict[str, float]:
         groups: dict[str, list[torch.Tensor]] = {
-            "blk_attn": [
-                p for b in raw_model.blocks
+            "enc_attn": [
+                p for b in raw_model.encoder_blocks
                 for name, p in b.named_parameters()
                 if "attn" in name and p.grad is not None
             ],
-            "blk_mlp": [
-                p for b in raw_model.blocks
+            "dec_attn": [
+                p for b in raw_model.decoder_blocks
+                for name, p in b.named_parameters()
+                if "attn" in name and p.grad is not None
+            ],
+            "enc_mlp": [
+                p for b in raw_model.encoder_blocks
+                for name, p in b.named_parameters()
+                if "mlp" in name and p.grad is not None
+            ],
+            "dec_mlp": [
+                p for b in raw_model.decoder_blocks
                 for name, p in b.named_parameters()
                 if "mlp" in name and p.grad is not None
             ],
@@ -911,6 +903,7 @@ def main() -> None:
 
     train_iter = infinite_batches(train_loader)
 
+    # Identify episodes long enough for a full rollout preview.
     _preview_length = args.context_latents + args.preview_rollout_latents
     _preview_eligible = [
         (fi, lc) for fi, lc in enumerate(dataset.latent_counts)
@@ -934,92 +927,60 @@ def main() -> None:
         log_console = progress.console
         task = progress.add_task("Training", total=max(args.max_steps - start_step, 0), status="")
 
-        accum_steps = args.gradient_accumulation_steps
-
         for step in range(start_step, args.max_steps):
-            accum_loss_sum = 0.0
-            accum_v_pred = None
-            accum_v_target = None
-            accum_t = None
-            accum_eps = None
-            accum_future = None
-            accum_batch_samples = 0
-            skip_step = False
             grad_norm = 0.0
+            cgnorms: dict[str, float] = {}
 
-            for _accum_idx in range(accum_steps):
-                batch = next(train_iter)
-                latents, actions = prepare_batch(
-                    batch,
-                    device=device,
-                    latent_normalization=latent_normalization,
+            batch = next(train_iter)
+            latents, actions = prepare_batch(
+                batch,
+                device=device,
+                latent_normalization=latent_normalization,
+            )
+
+            history = latents[:, :, :args.context_latents]
+            future = latents[:, :, args.context_latents:]
+            if future.shape[2] != 1:
+                raise ValueError(
+                    f"Diffusers training expects one future latent, got {future.shape[2]}"
                 )
 
-                history = latents[:, :, :args.context_latents]
-                future = latents[:, :, args.context_latents:]
-                if future.shape[2] != 1:
-                    raise ValueError(
-                        f"Unified training expects one future latent, got {future.shape[2]}"
-                    )
+            # Optional history perturbation
+            if (
+                error_buffer.enabled()
+                and step >= args.error_inject_start_step
+                and len(error_buffer) > 0
+                and random.random() < args.error_inject_prob
+            ):
+                perturb = error_buffer.sample(
+                    batch_size=history.shape[0],
+                    device=history.device,
+                    dtype=history.dtype,
+                    latents=args.context_latents,
+                )
+                if perturb is not None:
+                    history = history + args.error_inject_scale * perturb
 
-                # Optional history perturbation
-                if (
-                    error_buffer.enabled()
-                    and step >= args.error_inject_start_step
-                    and len(error_buffer) > 0
-                    and random.random() < args.error_inject_prob
-                ):
-                    perturb = error_buffer.sample(
-                        batch_size=history.shape[0],
-                        device=history.device,
-                        dtype=history.dtype,
-                        latents=args.context_latents,
-                    )
-                    if perturb is not None:
-                        history = history + args.error_inject_scale * perturb
+            noisy_future, v_target, t, eps = sample_flow_target(future, t_sampler)
+            model_input = torch.cat((history, noisy_future), dim=2)
+            action_cond_scale = None
+            if args.action_cfg_drop_prob > 0.0:
+                action_cond_scale = (
+                    torch.rand(actions.shape[0], device=device) >= args.action_cfg_drop_prob
+                ).to(dtype=model_input.dtype)
 
-                noisy_future, v_target, t, eps = sample_flow_target(future, t_sampler)
-                model_input = torch.cat((history, noisy_future), dim=2)
-                action_cond_scale = None
-                if args.action_cfg_drop_prob > 0.0:
-                    action_cond_scale = (
-                        torch.rand(actions.shape[0], device=device) >= args.action_cfg_drop_prob
-                    ).to(dtype=model_input.dtype)
+            with accelerator.autocast():
+                v_pred = model(
+                    model_input,
+                    actions,
+                    t,
+                    action_cond_scale=action_cond_scale,
+                )
+                loss = compute_flow_loss(v_pred, v_target, loss_type=args.flow_loss, huber_delta=args.huber_delta)
 
-                with accelerator.accumulate(model):
-                    with accelerator.autocast():
-                        v_pred = model(
-                            model_input,
-                            actions,
-                            t,
-                            action_cond_scale=action_cond_scale,
-                        )
-                        loss = compute_flow_loss(v_pred, v_target, loss_type=args.flow_loss, huber_delta=args.huber_delta)
-
-                    if not torch.isfinite(loss):
-                        optimizer.zero_grad(set_to_none=True)
-                        error_buffer.clear()
-                        skip_step = True
-                        break
-
-                    accelerator.backward(loss)
-
-                    if accelerator.sync_gradients:
-                        grad_norm = accelerator.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip).item()
-
-                    optimizer.step()
-                    optimizer.zero_grad(set_to_none=True)
-
-                accum_loss_sum += loss.item()
-                accum_batch_samples += latents.shape[0]
-                # Keep last micro-batch tensors for error buffer / logging.
-                accum_v_pred = v_pred
-                accum_v_target = v_target
-                accum_t = t
-                accum_eps = eps
-                accum_future = future
-
-            if skip_step:
+            if not torch.isfinite(loss):
+                optimizer.zero_grad(set_to_none=True)
+                error_buffer.clear()
                 advance_progress(
                     progress,
                     task,
@@ -1027,10 +988,8 @@ def main() -> None:
                 )
                 continue
 
-            lr_scheduler.step()
-            avg_loss = accum_loss_sum / accum_steps
-            with torch.no_grad():
-                error_buffer.add_batch(accum_eps - accum_v_pred - accum_future)
+            accelerator.backward(loss)
+            grad_norm = accelerator.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip).item()
 
             log_due = should_log_step(
                 step,
@@ -1043,15 +1002,23 @@ def main() -> None:
                 raw = accelerator.unwrap_model(model)
                 cgnorms = _component_gnorms(raw)
 
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
+            lr_scheduler.step()
+            loss_value = loss.item()
+            with torch.no_grad():
+                error_buffer.add_batch(eps - v_pred - future)
+
             samples_per_second, steps_per_second = throughput_tracker.update(
-                samples=accum_batch_samples * accelerator.num_processes,
+                samples=latents.shape[0] * accelerator.num_processes,
             )
 
             advance_progress(
                 progress,
                 task,
                 status=(
-                    f"loss={avg_loss:.5f} lr={lr_scheduler.get_last_lr()[0]:.2e}"
+                    f"loss={loss_value:.5f} lr={lr_scheduler.get_last_lr()[0]:.2e}"
                     + f" errbuf={len(error_buffer)}"
                     + f" sps={samples_per_second:.1f}"
                 ),
@@ -1059,18 +1026,21 @@ def main() -> None:
 
             if should_log:
                 with torch.no_grad():
-                    vp = accum_v_pred.detach().float()
-                    vt = accum_v_target.detach().float()
+                    vp = v_pred.detach().float()
+                    vt = v_target.detach().float()
                     v_pred_norm = vp.norm(dim=1).mean().item()
                     v_target_norm = vt.norm(dim=1).mean().item()
 
-                    x0_mse = F.mse_loss(accum_eps.detach().float() - vp, accum_future.detach().float()).item()
+                    # x0 reconstruction MSE (same formula as eval)
+                    x0_mse = F.mse_loss(eps.detach().float() - vp, future.detach().float()).item()
 
+                    # Cosine similarity between predicted and target velocity
                     vp_flat = vp.flatten(start_dim=1)
                     vt_flat = vt.flatten(start_dim=1)
                     cos_sim = F.cosine_similarity(vp_flat, vt_flat, dim=1).mean().item()
 
-                    t_vals = accum_t.detach().float()
+                    # Loss stratified by timestep third (early/mid/late)
+                    t_vals = t.detach().float()
                     loss_per_sample = (vp - vt).pow(2).flatten(start_dim=1).mean(dim=1)
                     t_low = t_vals < 1.0 / 3.0
                     t_mid = (t_vals >= 1.0 / 3.0) & (t_vals < 2.0 / 3.0)
@@ -1084,7 +1054,7 @@ def main() -> None:
                     "type": "train",
                     "step": step,
                     "elapsed_s": round(elapsed_s, 1),
-                    "loss": avg_loss,
+                    "loss": loss_value,
                     "x0_mse": x0_mse,
                     "v_cos_sim": cos_sim,
                     "loss_t_early": loss_t_early,
@@ -1093,8 +1063,8 @@ def main() -> None:
                     "grad_norm": grad_norm,
                     **{f"grad_norm_{k}": v for k, v in cgnorms.items()},
                     "lr": float(lr_scheduler.get_last_lr()[0]),
-                    "t_mean": float(accum_t.mean().item()),
-                    "t_std": float(accum_t.std().item()),
+                    "t_mean": float(t.mean().item()),
+                    "t_std": float(t.std().item()),
                     "v_pred_norm": v_pred_norm,
                     "v_target_norm": v_target_norm,
                     "error_buffer_size": len(error_buffer),
@@ -1146,6 +1116,7 @@ def main() -> None:
                     device=device,
                     context_latents=args.context_latents,
                     accelerator=accelerator,
+                    default_action_index=default_action_index,
                     loss_type=args.flow_loss,
                     huber_delta=args.huber_delta,
                     latent_normalization=latent_normalization,
@@ -1218,10 +1189,6 @@ def main() -> None:
                         t0_preview = time.perf_counter()
                         context_latent_count = args.context_latents
                         predicted_latent_count = args.preview_rollout_latents
-                        preview_context_latents = min(
-                            predicted_latent_count,
-                            context_latent_count + 1,
-                        )
 
                         # Sample a fresh clip of exactly the right length.
                         episode_index, episode_latent_count = random.choice(_preview_eligible)
@@ -1235,7 +1202,6 @@ def main() -> None:
                         )
 
                         seed_latents = reference_latents[:, :, :context_latent_count]
-                        preview_start_latent = max(0, context_latent_count - preview_context_latents)
 
                         t0_denoise = time.perf_counter()
                         rollout_latents = autoregressive_rollout(
@@ -1257,14 +1223,10 @@ def main() -> None:
 
                         t0_decode = time.perf_counter()
                         rollout_frame_indices = latents_to_frame_indices(
-                            video_vae,
-                            denormalize_for_preview(rollout_latents[:, :, preview_start_latent:]),
-                            accelerator=accelerator,
+                            video_vae, denormalize_for_preview(rollout_latents), accelerator=accelerator
                         )
                         reference_frame_indices = latents_to_frame_indices(
-                            video_vae,
-                            denormalize_for_preview(reference_latents[:, :, preview_start_latent:]),
-                            accelerator=accelerator,
+                            video_vae, denormalize_for_preview(reference_latents), accelerator=accelerator
                         )
                         torch.cuda.synchronize()
                         t_decode = time.perf_counter() - t0_decode
@@ -1273,8 +1235,8 @@ def main() -> None:
                         out_path = preview_path(output_dir, split="rollout", step=step)
                         save_rollout_preview(
                             out_path,
-                            frames_gt=reference_frame_indices[0],
-                            frames_pred=rollout_frame_indices[0],
+                            frames_gt=reference_frame_indices[0, context_latent_count:],
+                            frames_pred=rollout_frame_indices[0, context_latent_count:],
                             palette=palette,
                         )
                         t_save = time.perf_counter() - t0_save
@@ -1282,8 +1244,7 @@ def main() -> None:
                         t_preview = time.perf_counter() - t0_preview
                         log_console.print(
                             f"[rollout] {t_preview:.1f}s total "
-                            f"(latents={_preview_length} ctx={context_latent_count} "
-                            f"ctx_shown={context_latent_count - preview_start_latent} pred={predicted_latent_count} "
+                            f"(latents={_preview_length} ctx={context_latent_count} pred={predicted_latent_count} "
                             f"denoise={t_denoise:.1f}s "
                             f"decode={t_decode:.1f}s save={t_save:.1f}s) -> {out_path}",
                             markup=False,

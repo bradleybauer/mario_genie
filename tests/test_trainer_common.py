@@ -17,6 +17,7 @@ from src.training.trainer_common import (
     build_scheduler_from_metadata,
     build_warmup_cosine_scheduler,
     configure_resume_scheduler,
+    make_output_dir,
     resolve_resume_max_steps,
     set_optimizer_learning_rate,
 )
@@ -25,6 +26,34 @@ from src.training.trainer_common import (
 def _make_optimizer(lr: float = 2e-4) -> AdamW:
     parameter = torch.nn.Parameter(torch.tensor(1.0))
     return AdamW([parameter], lr=lr)
+
+
+def test_make_output_dir_resumes_in_checkpoint_parent(tmp_path: Path) -> None:
+    resume_path = tmp_path / "run" / "latest.pt"
+
+    output_dir = make_output_dir(
+        project_root=tmp_path,
+        output_dir=None,
+        resume_from=resume_path,
+        run_name=None,
+        default_prefix="trainer",
+    )
+
+    assert output_dir == resume_path.resolve().parent
+
+
+def test_make_output_dir_explicit_output_overrides_resume(tmp_path: Path) -> None:
+    output_dir = tmp_path / "other-run"
+
+    resolved = make_output_dir(
+        project_root=tmp_path,
+        output_dir=output_dir,
+        resume_from=tmp_path / "run" / "latest.pt",
+        run_name=None,
+        default_prefix="trainer",
+    )
+
+    assert resolved == output_dir
 
 
 def test_build_constant_scheduler_keeps_learning_rate_fixed() -> None:
