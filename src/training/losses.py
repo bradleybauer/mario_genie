@@ -115,6 +115,20 @@ def focal_cross_entropy(
     return loss.mean()
 
 
+def multiclass_accuracy(logits: Tensor, targets: Tensor) -> Tensor:
+    """Compute mean top-1 accuracy for ``(B, C, ...)`` logits and integer targets."""
+    if logits.ndim < 2:
+        raise ValueError(f"logits must have at least 2 dims, got shape {tuple(logits.shape)}")
+    if targets.shape != logits.shape[:1] + logits.shape[2:]:
+        raise ValueError(
+            "targets must match logits batch/spatial shape, got "
+            f"logits {tuple(logits.shape)} and targets {tuple(targets.shape)}"
+        )
+
+    predictions = logits.argmax(dim=1)
+    return predictions.eq(targets.long()).to(dtype=torch.float32).mean()
+
+
 def apply_binary_mask_loss_weight(
     pixel_weight: Tensor | None,
     mask: Tensor | None,

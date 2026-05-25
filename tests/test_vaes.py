@@ -335,6 +335,23 @@ def test_video_vit_vae_learned_temporal_positions_do_not_interpolate() -> None:
         model.encode(video)
 
 
+def test_video_vit_vae_learned_temporal_positions_compile_without_graph_break() -> None:
+    dynamo = pytest.importorskip("torch._dynamo")
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=4,
+        depth=1,
+        num_heads=4,
+    )
+    model.eval()
+    x = torch.randn(1, model.hidden_dim, 3, model.latent_height, model.latent_width)
+
+    explanation = dynamo.explain(model.encoder)(x, start_frame=0)
+
+    assert explanation.graph_break_count == 0
+
+
 def test_video_vit_vae_overlap_causal_stream_encoder_matches_full_encode() -> None:
     model = VideoViTVAE(
         num_colors=8,

@@ -76,6 +76,12 @@ def _validate_temporal_position_encoding(value: str) -> str:
     return value
 
 
+def _validate_attention_backend(value: str) -> str:
+    if value not in {"sdpa", "manual"}:
+        raise ValueError("attention_backend must be 'sdpa' or 'manual'")
+    return value
+
+
 def _apply_temporal_rope(x: Tensor, frame_positions: Tensor) -> Tensor:
     rope_dim = x.shape[-1] - (x.shape[-1] % 2)
     if rope_dim == 0:
@@ -106,6 +112,7 @@ class TemporalCausalSelfAttention(nn.Module):
         num_heads: int,
         dropout: float,
         temporal_position_encoding: str,
+        attention_backend: str,
     ) -> None:
         super().__init__()
         if num_heads <= 0:
@@ -116,6 +123,7 @@ class TemporalCausalSelfAttention(nn.Module):
         self.head_dim = hidden_dim // num_heads
         self.scale = self.head_dim**-0.5
         self.temporal_position_encoding = _validate_temporal_position_encoding(temporal_position_encoding)
+        self.attention_backend = _validate_attention_backend(attention_backend)
         self.qkv = nn.Linear(hidden_dim, hidden_dim * 3)
         self.attn_drop = nn.Dropout(dropout)
         self.proj = nn.Linear(hidden_dim, hidden_dim)
@@ -129,10 +137,21 @@ class TemporalCausalSelfAttention(nn.Module):
         if self.temporal_position_encoding == "rope":
             query = _apply_temporal_rope(query, frame_positions)
             key = _apply_temporal_rope(key, frame_positions)
-        attn = (query * self.scale) @ key.transpose(-2, -1)
-        attn = attn.masked_fill(attn_mask.unsqueeze(0).unsqueeze(0), torch.finfo(attn.dtype).min)
-        attn = self.attn_drop(attn.softmax(dim=-1))
-        x = (attn @ value).transpose(1, 2).reshape(batch_size, tokens, channels)
+        if self.attention_backend == "sdpa":
+            x = F.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                attn_mask=(~attn_mask).unsqueeze(0).unsqueeze(0),
+                dropout_p=self.attn_drop.p if self.training else 0.0,
+                is_causal=False,
+            )
+        else:
+            attn = (query * self.scale) @ key.transpose(-2, -1)
+            attn = attn.masked_fill(attn_mask.unsqueeze(0).unsqueeze(0), torch.finfo(attn.dtype).min)
+            attn = self.attn_drop(attn.softmax(dim=-1))
+            x = attn @ value
+        x = x.transpose(1, 2).reshape(batch_size, tokens, channels)
         return self.proj_drop(self.proj(x))
 
 
@@ -145,6 +164,7 @@ class TemporalCausalTransformerLayer(nn.Module):
         mlp_ratio: float,
         dropout: float,
         temporal_position_encoding: str,
+        attention_backend: str,
     ) -> None:
         super().__init__()
         if mlp_ratio <= 0.0:
@@ -155,6 +175,7 @@ class TemporalCausalTransformerLayer(nn.Module):
             num_heads=num_heads,
             dropout=dropout,
             temporal_position_encoding=temporal_position_encoding,
+            attention_backend=attention_backend,
         )
         self.norm2 = nn.LayerNorm(hidden_dim)
         mlp_hidden_dim = max(int(hidden_dim * mlp_ratio), hidden_dim)
@@ -183,6 +204,7 @@ class TemporalCausalTransformer(nn.Module):
         window_size: int,
         temporal_position_encoding: str,
         max_temporal_positions: int,
+        attention_backend: str,
     ) -> None:
         super().__init__()
         if depth <= 0:
@@ -195,6 +217,7 @@ class TemporalCausalTransformer(nn.Module):
         self.window_size = int(window_size)
         self.context_frames = _temporal_context_frames(depth=depth, window_size=window_size)
         self.temporal_position_encoding = _validate_temporal_position_encoding(temporal_position_encoding)
+        self.attention_backend = _validate_attention_backend(attention_backend)
         self.max_temporal_positions = int(max_temporal_positions)
         self.temporal_pos = (
             nn.Parameter(torch.zeros(1, hidden_dim, self.max_temporal_positions, 1, 1))
@@ -209,6 +232,7 @@ class TemporalCausalTransformer(nn.Module):
                     mlp_ratio=mlp_ratio,
                     dropout=dropout,
                     temporal_position_encoding=self.temporal_position_encoding,
+                    attention_backend=self.attention_backend,
                 )
                 for _ in range(depth)
             ]
@@ -217,15 +241,17 @@ class TemporalCausalTransformer(nn.Module):
         if self.temporal_pos is not None:
             nn.init.trunc_normal_(self.temporal_pos, std=0.02)
 
-    def _add_learned_temporal_position(self, x: Tensor, frame_positions: Tensor) -> Tensor:
+    def _add_learned_temporal_position(self, x: Tensor, *, start_frame: int) -> Tensor:
         if self.temporal_pos is None:
             return x
-        if frame_positions[0].item() < 0 or frame_positions[-1].item() >= self.max_temporal_positions:
+        frames = x.shape[2]
+        end_frame = start_frame + frames
+        if start_frame < 0 or end_frame > self.max_temporal_positions:
             raise ValueError(
                 f"learned temporal position table has length {self.max_temporal_positions}, "
-                f"but positions {int(frame_positions[0])}..{int(frame_positions[-1])} were requested"
+                f"but positions {start_frame}..{end_frame - 1} were requested"
             )
-        temporal_pos = self.temporal_pos[:, :, frame_positions]
+        temporal_pos = self.temporal_pos[:, :, start_frame:end_frame]
         return x + temporal_pos.to(device=x.device, dtype=x.dtype)
 
     def forward(self, x: Tensor, *, start_frame: int = 0) -> Tensor:
@@ -233,7 +259,7 @@ class TemporalCausalTransformer(nn.Module):
         if frames <= 0:
             return x
         frame_positions = torch.arange(start_frame, start_frame + frames, device=x.device)
-        x = self._add_learned_temporal_position(x, frame_positions)
+        x = self._add_learned_temporal_position(x, start_frame=start_frame)
         token_frame_positions = frame_positions.repeat_interleave(height * width)
         attn_mask = _make_temporal_causal_window_mask_from_positions(
             query_frame_positions=token_frame_positions,
@@ -275,6 +301,7 @@ class StreamingCausalOverlappingPatchDecoder(nn.Module):
         attention_window: int,
         temporal_position_encoding: str,
         max_temporal_positions: int,
+        attention_backend: str,
     ) -> None:
         super().__init__()
         self.num_colors = num_colors
@@ -301,6 +328,7 @@ class StreamingCausalOverlappingPatchDecoder(nn.Module):
             window_size=attention_window,
             temporal_position_encoding=temporal_position_encoding,
             max_temporal_positions=max_temporal_positions,
+            attention_backend=attention_backend,
         )
         self.token_expand = nn.Linear(hidden_dim, hidden_dim * expand_factor * expand_factor)
         self.feature_blocks = nn.Sequential(LocalResidualBlock3D(hidden_dim), LocalResidualBlock3D(hidden_dim))
@@ -433,6 +461,7 @@ class VideoViTVAE(nn.Module):
         decoder_attention_window: int | None = None,
         temporal_position_encoding: str = "learned",
         max_temporal_positions: int = 512,
+        attention_backend: str = "sdpa",
     ) -> None:
         super().__init__()
         if temporal_downsample not in (0, 1):
@@ -452,6 +481,7 @@ class VideoViTVAE(nn.Module):
         self.latent_grid_size = normalize_latent_grid_size(latent_grid_size)
         self.architecture = "overlap-causal-stream"
         self.temporal_position_encoding = _validate_temporal_position_encoding(temporal_position_encoding)
+        self.attention_backend = _validate_attention_backend(attention_backend)
         self.patch_size = _HIERARCHICAL_PATCH_SIZE
         self.decoder_patch_size = _OVERLAP_DECODER_PATCH_SIZE
         self.latent_height = _downsampled_spatial_size(
@@ -507,6 +537,7 @@ class VideoViTVAE(nn.Module):
             window_size=self.encoder_attention_window,
             temporal_position_encoding=self.temporal_position_encoding,
             max_temporal_positions=self.max_temporal_positions,
+            attention_backend=self.attention_backend,
         )
         self.encoder_out = nn.Conv3d(self.hidden_dim, latent_channels * 2, kernel_size=1)
 
@@ -524,6 +555,7 @@ class VideoViTVAE(nn.Module):
             attention_window=self.decoder_attention_window,
             temporal_position_encoding=self.temporal_position_encoding,
             max_temporal_positions=self.max_temporal_positions,
+            attention_backend=self.attention_backend,
         )
 
         self.spatial_pos = nn.Parameter(torch.zeros(1, self.hidden_dim, 1, self.latent_height, self.latent_width))
@@ -713,6 +745,9 @@ class VideoViTVAE(nn.Module):
             return min(max_frames, latent_frames * 2)
         return min(max_frames, latent_frames)
 
+    def init_decode_stream_state(self) -> dict[str, object]:
+        return self.decoder.init_stream_state()
+
     def decode(self, latents: Tensor, *, output_shape: tuple[int, int, int] | None = None) -> Tensor:
         x = self.decoder(latents)
         if output_shape is not None:
@@ -723,9 +758,6 @@ class VideoViTVAE(nn.Module):
                 )
             x = x[:, :, :output_frames, :output_height, :output_width]
         return x
-
-    def init_decode_stream_state(self) -> dict[str, object]:
-        return self.decoder.init_stream_state()
 
     def decode_stream(
         self,

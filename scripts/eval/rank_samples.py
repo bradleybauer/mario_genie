@@ -192,6 +192,7 @@ def _build_model_from_config(config: dict, num_colors: int, device: torch.device
             decoder_attention_window=_config_value(model_cfg, training_cfg, config, "vit_decoder_attention_window", None),
             temporal_position_encoding=str(_config_value(model_cfg, training_cfg, config, "vit_temporal_position_encoding", "rope")),
             max_temporal_positions=int(_config_value(model_cfg, training_cfg, config, "vit_max_temporal_positions", default_temporal_positions)),
+            attention_backend=str(_config_value(model_cfg, training_cfg, config, "vit_attention_backend", "sdpa")),
         ).to(device)
     else:
         model = VideoVAE(**common_kwargs).to(device)

@@ -29,6 +29,7 @@ from src.training.gan_training import LeCAMEMA, hinge_discriminator_loss, hinge_
 from src.training.losses import (
     apply_binary_mask_loss_weight,
     focal_cross_entropy,
+    multiclass_accuracy,
     temporal_change_weight,
     vae_kl_loss,
 )
@@ -1210,6 +1211,7 @@ def main() -> None:
             accum_steps = args.gradient_accumulation_steps
             accum_loss_sum = 0.0
             accum_recon_sum = 0.0
+            accum_accuracy_sum = 0.0
             accum_kl_sum = 0.0
             accum_raw_kl_sum = 0.0
             accum_nf_sum = 0.0
@@ -1274,6 +1276,7 @@ def main() -> None:
                         gamma=args.focal_gamma,
                         pixel_weight=pixel_weight,
                     )
+                    accuracy = multiclass_accuracy(recon_logits, recon_targets)
                     kl_loss = vae_kl_loss(
                         outputs.posterior_mean.float(),
                         outputs.posterior_logvar.float(),
@@ -1347,6 +1350,7 @@ def main() -> None:
                 # Track per-micro-step scalars for logging (outside accumulate context).
                 accum_loss_sum += loss.item()
                 accum_recon_sum += recon_loss.item()
+                accum_accuracy_sum += accuracy.item()
                 accum_kl_sum += kl_loss.item()
                 if args.kl_free_bits > 0.0:
                     accum_raw_kl_sum += raw_kl_loss.item()  # type: ignore[possibly-undefined]
@@ -1366,6 +1370,7 @@ def main() -> None:
             # Compute averaged loss values for logging.
             avg_loss = accum_loss_sum / accum_steps
             avg_recon = accum_recon_sum / accum_steps
+            avg_accuracy = accum_accuracy_sum / accum_steps
             avg_kl = accum_kl_sum / accum_steps
             raw_kl_loss_value = accum_raw_kl_sum / accum_steps if args.kl_free_bits > 0.0 else avg_kl
             next_frame_loss_value = accum_nf_sum / accum_steps
@@ -1406,7 +1411,7 @@ def main() -> None:
             if is_main_process:
                 status = (
                     f"res={current_frame_size} "
-                    f"loss={avg_loss:.4f} recon={avg_recon:.4f} "
+                    f"loss={avg_loss:.4f} recon={avg_recon:.4f} acc={avg_accuracy:.4f} "
                     f"kl={avg_kl:.4f} lr={scheduler.get_last_lr()[0]:.2e} "
                     f"gnorm={grad_norm:.2f} "
                     f"samp/s={samples_per_second:.0f} step/s={steps_per_second:.2f}"
@@ -1448,6 +1453,7 @@ def main() -> None:
                     "frame_size": int(current_frame_size),
                     "loss": avg_loss,
                     "recon_loss": avg_recon,
+                    "accuracy": avg_accuracy,
                     "kl_loss": avg_kl,
                     "grad_norm": grad_norm,
                     "lr": float(scheduler.get_last_lr()[0]),

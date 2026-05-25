@@ -36,6 +36,13 @@ def add_model_specific_args(parser: argparse.ArgumentParser) -> None:
         help="Temporal position encoding inside causal ViT attention. Learned uses a fixed table sized to --clip-frames; RoPE uses rotary query/key phases.",
     )
     parser.add_argument(
+        "--vit-attention-backend",
+        type=str,
+        default="sdpa",
+        choices=["sdpa", "manual"],
+        help="Attention implementation for ViT temporal blocks. SDPA uses PyTorch's scaled-dot-product attention fast path.",
+    )
+    parser.add_argument(
         "--vit-encoder-attention-window",
         type=int,
         default=16,
@@ -63,6 +70,8 @@ def validate_model_specific_args(parser: argparse.ArgumentParser, args: argparse
         parser.error("--vit-mlp-ratio must be > 0")
     if args.vit_temporal_position_encoding not in {"learned", "rope"}:
         parser.error("--vit-temporal-position-encoding must be 'learned' or 'rope'")
+    if args.vit_attention_backend not in {"sdpa", "manual"}:
+        parser.error("--vit-attention-backend must be 'sdpa' or 'manual'")
     if args.vit_encoder_attention_window <= 0:
         parser.error("--vit-encoder-attention-window must be > 0")
     if args.vit_decoder_attention_window is not None and args.vit_decoder_attention_window <= 0:
@@ -92,6 +101,7 @@ def build_model_kwargs(args: argparse.Namespace, *, num_colors: int) -> dict[str
         "decoder_attention_window": args.vit_decoder_attention_window,
         "temporal_position_encoding": args.vit_temporal_position_encoding,
         "max_temporal_positions": _latent_clip_frames(args),
+        "attention_backend": args.vit_attention_backend,
     }
 
 
@@ -137,6 +147,7 @@ def build_model_config(
             "vit_encoder_attention_window": int(args.vit_encoder_attention_window),
             "vit_decoder_attention_window": int(args.vit_decoder_attention_window or args.vit_encoder_attention_window),
             "vit_temporal_position_encoding": temporal_position_encoding,
+            "vit_attention_backend": str(args.vit_attention_backend),
             "vit_streaming_encoder_context_frames": int(args.vit_depth) * (int(args.vit_encoder_attention_window) - 1),
             "vit_streaming_decoder_context_frames": int(args.vit_depth) * (int(args.vit_decoder_attention_window or args.vit_encoder_attention_window) - 1),
         }

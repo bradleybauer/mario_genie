@@ -14,6 +14,7 @@ from src.models.auxiliary_heads import temporal_smoothness_loss
 from src.training.losses import (
     apply_binary_mask_loss_weight,
     focal_cross_entropy,
+    multiclass_accuracy,
     temporal_change_weight,
     vae_kl_loss,
 )
@@ -138,6 +139,7 @@ def evaluate_video_vae(
     for module, _was_training in module_modes:
         module.eval()
     recon_losses: list[float] = []
+    accuracies: list[float] = []
     kl_losses: list[float] = []
     raw_kl_losses: list[float] = []
     next_frame_losses: list[float] = []
@@ -180,11 +182,13 @@ def evaluate_video_vae(
                 gamma=focal_gamma,
                 pixel_weight=pixel_weight,
             )
+            accuracy = multiclass_accuracy(recon_logits, recon_targets)
             kl_loss = vae_kl_loss(outputs.posterior_mean, outputs.posterior_logvar, free_bits=kl_free_bits)
             if kl_free_bits > 0.0:
                 raw_kl_loss = vae_kl_loss(outputs.posterior_mean, outputs.posterior_logvar)
                 raw_kl_losses.append(raw_kl_loss.item())
             recon_losses.append(recon_loss.item())
+            accuracies.append(accuracy.item())
             kl_losses.append(kl_loss.item())
             with autocast_context():
                 if next_frame_predictor is not None and next_frame_weight > 0:
@@ -210,7 +214,7 @@ def evaluate_video_vae(
         torch.cuda.empty_cache()
 
     if not recon_losses:
-        metrics = {"recon_loss": 0.0, "kl_loss": 0.0, "loss": 0.0}
+        metrics = {"recon_loss": 0.0, "kl_loss": 0.0, "loss": 0.0, "accuracy": 0.0}
         if next_frame_predictor is not None:
             metrics["next_frame_loss"] = 0.0
         if temporal_smooth_weight > 0:
@@ -218,6 +222,7 @@ def evaluate_video_vae(
         return metrics, preview
 
     mean_recon = float(np.mean(recon_losses))
+    mean_accuracy = float(np.mean(accuracies)) if accuracies else 0.0
     mean_kl = float(np.mean(kl_losses))
     mean_raw_kl = float(np.mean(raw_kl_losses)) if raw_kl_losses else mean_kl
     mean_next_frame = float(np.mean(next_frame_losses)) if next_frame_losses else 0.0
@@ -226,6 +231,7 @@ def evaluate_video_vae(
         local_stats = torch.tensor(
             [
                 float(np.sum(recon_losses)),
+                float(np.sum(accuracies)),
                 float(np.sum(kl_losses)),
                 float(np.sum(raw_kl_losses) if raw_kl_losses else np.sum(kl_losses)),
                 float(np.sum(next_frame_losses)),
@@ -236,14 +242,16 @@ def evaluate_video_vae(
             dtype=torch.float64,
         )
         reduced_stats = accelerator.reduce(local_stats, reduction="sum")
-        denom = max(float(reduced_stats[5].item()), 1.0)
+        denom = max(float(reduced_stats[6].item()), 1.0)
         mean_recon = float(reduced_stats[0].item() / denom)
-        mean_kl = float(reduced_stats[1].item() / denom)
-        mean_raw_kl = float(reduced_stats[2].item() / denom)
-        mean_next_frame = float(reduced_stats[3].item() / denom)
-        mean_temporal_smooth = float(reduced_stats[4].item() / denom)
+        mean_accuracy = float(reduced_stats[1].item() / denom)
+        mean_kl = float(reduced_stats[2].item() / denom)
+        mean_raw_kl = float(reduced_stats[3].item() / denom)
+        mean_next_frame = float(reduced_stats[4].item() / denom)
+        mean_temporal_smooth = float(reduced_stats[5].item() / denom)
     metrics = {
         "recon_loss": mean_recon,
+        "accuracy": mean_accuracy,
         "kl_loss": mean_kl,
         "loss": (
             mean_recon

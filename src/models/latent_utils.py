@@ -220,6 +220,7 @@ def load_video_vae(
             decoder_attention_window=config_value(model_cfg, training_cfg, cfg, "vit_decoder_attention_window", None),
             temporal_position_encoding=str(config_value(model_cfg, training_cfg, cfg, "vit_temporal_position_encoding", "rope")),
             max_temporal_positions=int(config_value(model_cfg, training_cfg, cfg, "vit_max_temporal_positions", default_temporal_positions)),
+            attention_backend=str(config_value(model_cfg, training_cfg, cfg, "vit_attention_backend", "sdpa")),
         )
     else:
         vae = VideoVAE(**common_kwargs)

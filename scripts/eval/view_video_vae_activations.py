@@ -160,6 +160,7 @@ def _build_model(config: dict, device: torch.device) -> torch.nn.Module:
             decoder_attention_window=_config_value(mcfg, tcfg, "vit_decoder_attention_window", None),
             temporal_position_encoding=str(_config_value(mcfg, tcfg, "vit_temporal_position_encoding", "rope")),
             max_temporal_positions=int(_config_value(mcfg, tcfg, "vit_max_temporal_positions", default_temporal_positions)),
+            attention_backend=str(_config_value(mcfg, tcfg, "vit_attention_backend", "sdpa")),
         )
     elif model_name in {"video_vae", ""}:
         model = VideoVAE(**common_kwargs)
