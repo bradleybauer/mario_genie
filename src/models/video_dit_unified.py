@@ -236,14 +236,16 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
         positional = spatial.unsqueeze(0).unsqueeze(2) + temporal.unsqueeze(1)
         return rearrange(positional, "b n t d -> b (n t) d")
 
-    def _encode_actions(self, actions: Tensor, *, dtype: torch.dtype) -> Tensor:
+    def _encode_actions(self, actions: Tensor, *, start_latent: int, dtype: torch.dtype) -> Tensor:
         if actions.dtype != torch.long:
             actions = actions.long()
         bits = self.action_bit_lut[actions].to(dtype=dtype)
         action_emb = self.action_mlp(bits)
         action_emb = action_emb + self.action_frame_pos.to(dtype=dtype)
         action_emb = rearrange(action_emb, "b t f d -> b t (f d)")
-        return self.action_to_model(action_emb)
+        action_tokens = self.action_to_model(action_emb)
+        temporal = self.temporal_pos[:, start_latent : start_latent + actions.shape[1]].to(dtype=dtype)
+        return action_tokens + temporal
 
     @staticmethod
     def _prepare_action_cond_scale(
@@ -352,7 +354,7 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
         )
 
         # Action tokens for all timesteps.
-        action_tokens = self._encode_actions(actions, dtype=tokens.dtype)
+        action_tokens = self._encode_actions(actions, start_latent=0, dtype=tokens.dtype)
 
         # Timestep conditioning.
         t_proj = self.time_proj(timesteps.float()).to(

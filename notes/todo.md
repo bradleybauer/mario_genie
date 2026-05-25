@@ -12,6 +12,7 @@ video vae
     vit vs conv
     composting
     scaling up?
+    st-attention vs full spatiotemporal attn
     still havent trained to convergence
         feel like it's not worth before doing somethign with curriculum?
 ram vae
@@ -21,6 +22,7 @@ audio vae
 general
     nas
     chkpt resume works?
+    attn visualization
 
 I bet increasing focal gamma raises the max kl weight i can use while still fitting the dataset with high accuracy
 

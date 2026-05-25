@@ -48,6 +48,19 @@ def test_unified_uses_diffusers_timestep_scale() -> None:
     assert model.time_proj.scale == 1000.0
 
 
+def test_unified_action_tokens_include_temporal_position() -> None:
+    model = _make_model()
+    actions = torch.tensor([[[3, 7]]], dtype=torch.long)
+
+    with torch.no_grad():
+        model.temporal_pos[:, 0].fill_(0.0)
+        model.temporal_pos[:, 5].fill_(1.0)
+        token_at_zero = model._encode_actions(actions, start_latent=0, dtype=torch.float32)
+        token_at_five = model._encode_actions(actions, start_latent=5, dtype=torch.float32)
+
+    assert not torch.allclose(token_at_zero, token_at_five)
+
+
 def test_unified_rejects_scalar_action_timesteps() -> None:
     model = _make_model()
     context_latents = 4

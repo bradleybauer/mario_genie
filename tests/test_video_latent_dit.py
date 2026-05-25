@@ -126,6 +126,19 @@ def test_dropped_action_conditioning_is_invariant_to_action_ids() -> None:
     assert torch.allclose(vel_a, vel_b, atol=1e-5)
 
 
+def test_action_tokens_include_temporal_position() -> None:
+    model = _make_model()
+    actions = torch.tensor([[[3, 7]]], dtype=torch.long)
+
+    with torch.no_grad():
+        model.temporal_pos[:, 0].fill_(0.0)
+        model.temporal_pos[:, 5].fill_(1.0)
+        token_at_zero = model._encode_actions(actions, start_latent=0, dtype=torch.float32)
+        token_at_five = model._encode_actions(actions, start_latent=5, dtype=torch.float32)
+
+    assert not torch.allclose(token_at_zero, token_at_five)
+
+
 def test_encode_decode_matches_forward_when_actions_dropped() -> None:
     model = _make_model()
     model.eval()
