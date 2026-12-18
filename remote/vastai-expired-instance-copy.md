@@ -4,14 +4,14 @@ Normal SSH and `scp` stop working once the instance is expired or otherwise full
 
 ## What still works
 
-- Use the `mario` conda env for all `vastai` commands in this repo.
+- Use `uv run` for all `vastai` commands in this repo.
 - Use `vastai execute` to inspect the expired instance and confirm the files you want are still there.
 - Use the structured container copy syntax `C.<instance_id>:<path>` instead of the legacy `<instance_id>:<path>` format when pulling files locally.
 
 ## Inspect the expired instance
 
 ```bash
-conda run -n mario vastai execute 34645748 "ls /root/mario/checkpoints/video_latent_dit_20260412_213055"
+uv run vastai execute 34645748 "ls /root/mario/checkpoints/video_latent_dit_20260412_213055"
 ```
 
 That works even when direct SSH fails.
@@ -22,7 +22,7 @@ Copy a single file first as a cheap check:
 
 ```bash
 mkdir -p /home/bradley/mario/checkpoints/hmm
-conda run -n mario vastai copy \
+uv run vastai copy \
   --identity /home/bradley/.ssh/id_ed25519 \
   C.34645748:/root/mario/checkpoints/video_latent_dit_20260412_213055/metrics.json \
   local:/home/bradley/mario/checkpoints/hmm/
@@ -32,7 +32,7 @@ Then copy the full directory:
 
 ```bash
 mkdir -p /home/bradley/mario/checkpoints/hmm
-conda run -n mario vastai copy \
+uv run vastai copy \
   --identity /home/bradley/.ssh/id_ed25519 \
   C.34645748:/root/mario/checkpoints/video_latent_dit_20260412_213055/ \
   local:/home/bradley/mario/checkpoints/hmm/

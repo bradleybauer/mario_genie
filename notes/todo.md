@@ -4,7 +4,9 @@ dit
     cfg
     unified vs not
     vae space
+    using more rope: bb remember that u added learned attn weight bias also
     scaled up training
+    disable latent norm using dataset stats?
 video vae
     rank samples
     temporal downsampling
@@ -23,6 +25,36 @@ general
     nas
     chkpt resume works?
     attn visualization
+data collection
+    docker
+    beat game no coins challenge
+    beat game stomp all enemies challenge
+    die everywhere w/ random saves
+    beat game small/big/fire
+random
+    derf vs rms_norm vs dyt
+    how do stats of output of network change with arch when input is std guassian, choose arch that gets closest to dataset stats
+    I want multi style and different level layout, possibly random layout, for encoder with high sample weights or over sampling on vanilla mario
+    Simclr & moco / siglip
+    I think initial dit ar was getting stuck in low density spiky regions of the latent space that would be fixed by a highly regularized latent space that's more smooth
+    What actually is rectified flow? Should I add a reflow stage? 
+    other optimizers
+    Pv-vae
+    Masked autoencoder but with 100% noise prob in rect area
+    Looped tfs? Elt. Maybe fine tune the global map
+    8 and 4 bit? Nvpf4
+    Binarized neural network is neat: https://prismml.com/news/bonsai-8b 
+    Continuous step distillation https://huggingface.co/papers/2605.06376
+    Apparently joint attention is quite popular vs cross attention
+    Single steam vs dual steam
+    Convnext cnn arch, depthwise used sorta like attn
+    Ok 3d rope is cool it gives temporal and positional embedding without adding anything to the feature embeddings
+    To increase perimeter count of a diffusion transformer you should also consider increasing the number of heads not just the dimensionality of each head because that gives you more like attention maps
+    Let's profile the play world model inference script to understand if the poor performance is due to the vae or due to the d i t
+    Low-rank noise but get to distribute noise randomly and optionally
+    "Jepa similarity"
+
+
 
 I bet increasing focal gamma raises the max kl weight i can use while still fitting the dataset with high accuracy
 

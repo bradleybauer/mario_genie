@@ -16,6 +16,7 @@ from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from diffusers.models.modeling_utils import ModelMixin
 from einops import rearrange
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 
 DIFFUSERS_TIMESTEP_SCALE = 1000.0
@@ -89,7 +90,6 @@ class UnifiedDiTBlock(nn.Module):
         *,
         action_tokens: Tensor,
         cond: Tensor,
-        action_cond_scale: Tensor | None = None,
     ) -> Tensor:
         h = self.norm1(tokens, cond)
         tokens = tokens + self.self_attn(h)
@@ -99,8 +99,6 @@ class UnifiedDiTBlock(nn.Module):
             q,
             encoder_hidden_states=action_tokens,
         )
-        if action_cond_scale is not None:
-            action_update = action_update * action_cond_scale
         tokens = tokens + action_update
 
         tokens = tokens + self.mlp(self.norm3(tokens, cond))
@@ -210,6 +208,10 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
         self.final_mod = nn.Linear(d_model, 2 * d_model)
         nn.init.zeros_(self.final_mod.weight)
         nn.init.zeros_(self.final_mod.bias)
+        self.gradient_checkpointing = False
+
+    def set_gradient_checkpointing(self, enabled: bool = True) -> None:
+        self.gradient_checkpointing = bool(enabled)
 
     @staticmethod
     def _spatial_coords(
@@ -247,30 +249,9 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
         temporal = self.temporal_pos[:, start_latent : start_latent + actions.shape[1]].to(dtype=dtype)
         return action_tokens + temporal
 
-    @staticmethod
-    def _prepare_action_cond_scale(
-        action_cond_scale: Tensor | float | None,
-        *,
-        batch_size: int,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> Tensor | None:
-        if action_cond_scale is None:
-            return None
-        scale = torch.as_tensor(action_cond_scale, device=device, dtype=dtype)
-        if scale.ndim == 0:
-            scale = scale.expand(batch_size)
-        elif scale.ndim == 2 and scale.shape[1] == 1:
-            scale = scale[:, 0]
-        elif scale.ndim != 1:
-            raise ValueError(
-                f"Expected action_cond_scale scalar, (B,), or (B, 1); got {tuple(scale.shape)}"
-            )
-        if scale.shape[0] != batch_size:
-            raise ValueError(f"Expected action_cond_scale batch size {batch_size}, got {scale.shape[0]}")
-        return scale.view(batch_size, 1, 1)
-
     def _validate_actions(self, actions: Tensor) -> None:
+        if torch.compiler.is_compiling():
+            return
         if torch.any(actions < 0) or torch.any(actions >= self.num_actions):
             raise ValueError(
                 f"Action IDs must be in [0, {self.num_actions - 1}] "
@@ -282,7 +263,6 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
         latents: Tensor,
         actions: Tensor,
         timesteps: Tensor,
-        action_cond_scale: Tensor | float | None = None,
     ) -> Tensor:
         """Forward pass through the unified bidirectional DiT.
 
@@ -334,12 +314,6 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
             raise ValueError(f"Expected {batch} timesteps, got {timesteps.shape[0]}")
 
         self._validate_actions(actions)
-        cond_scale = self._prepare_action_cond_scale(
-            action_cond_scale,
-            batch_size=batch,
-            device=latents.device,
-            dtype=latents.dtype,
-        )
 
         # Project all latents (history + noisy future) into token space.
         tokens = rearrange(latents, "b c t h w -> b (h w t) c")
@@ -364,12 +338,20 @@ class VideoLatentDiTUnified(ModelMixin, ConfigMixin):
 
         # Process all tokens jointly through the unified stack.
         for block in self.blocks:
-            tokens = block(
-                tokens,
-                action_tokens=action_tokens,
-                cond=cond,
-                action_cond_scale=cond_scale,
-            )
+            if self.gradient_checkpointing and self.training:
+                tokens = _grad_checkpoint(
+                    block,
+                    tokens,
+                    action_tokens=action_tokens,
+                    cond=cond,
+                    use_reentrant=False,
+                )
+            else:
+                tokens = block(
+                    tokens,
+                    action_tokens=action_tokens,
+                    cond=cond,
+                )
 
         # Final modulated norm + output projection.
         tokens = self.final_norm(tokens)

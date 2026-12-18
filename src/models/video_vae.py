@@ -558,6 +558,8 @@ class VideoVAE(nn.Module):
         *,
         max_drop_ratio: float = 0.3,
         sample_posterior: bool = True,
+        decoder_latent_noise_std: float = 0.0,
+        decoder_latent_noise_prob: float = 1.0,
     ) -> VideoVAEPredictiveOutput:
         """Encode a prefix and decode a full sequence with learned future padding."""
         if video.ndim != 5:
@@ -588,6 +590,17 @@ class VideoVAE(nn.Module):
             decoder_latents = torch.cat((latents, pad), dim=2)
         else:
             decoder_latents = latents
+        if (isinstance(decoder_latent_noise_std, Tensor) or decoder_latent_noise_std > 0.0) and decoder_latent_noise_prob > 0.0:
+            shape = (decoder_latents.shape[0], 1, decoder_latents.shape[2], 1, 1)
+            scale = (
+                decoder_latent_noise_std.to(device=decoder_latents.device, dtype=torch.float32)
+                if isinstance(decoder_latent_noise_std, Tensor)
+                else decoder_latents.new_tensor(float(decoder_latent_noise_std), dtype=torch.float32)
+            )
+            sigma = torch.rand(shape, device=decoder_latents.device, dtype=torch.float32) * scale
+            if decoder_latent_noise_prob < 1.0:
+                sigma = sigma * (torch.rand(shape, device=decoder_latents.device) < float(decoder_latent_noise_prob)).float()
+            decoder_latents = decoder_latents + torch.randn_like(decoder_latents) * sigma.to(dtype=decoder_latents.dtype)
         logits = self.decode(decoder_latents, output_shape=output_shape)
         return VideoVAEPredictiveOutput(
             logits=logits,
@@ -606,6 +619,8 @@ class VideoVAE(nn.Module):
         sample_posterior: bool = True,
         predictive_reconstruction: bool = False,
         predictive_max_drop_ratio: float = 0.3,
+        decoder_latent_noise_std: float = 0.0,
+        decoder_latent_noise_prob: float = 1.0,
     ) -> VideoVAEOutput:
         """Accept one-hot palette frames ``(B, C, T, H, W)``."""
         if predictive_reconstruction:
@@ -613,6 +628,8 @@ class VideoVAE(nn.Module):
                 video,
                 max_drop_ratio=predictive_max_drop_ratio,
                 sample_posterior=sample_posterior,
+                decoder_latent_noise_std=decoder_latent_noise_std,
+                decoder_latent_noise_prob=decoder_latent_noise_prob,
             )
         if video.ndim != 5:
             raise ValueError(f"Expected (B, C, T, H, W), got {tuple(video.shape)}")
@@ -623,7 +640,19 @@ class VideoVAE(nn.Module):
         output_shape = (video.shape[2], video.shape[3], video.shape[4])
         mean, logvar = self.encode(video)
         latents = self.reparameterize(mean, logvar, sample_posterior=sample_posterior)
-        logits = self.decode(latents, output_shape=output_shape)
+        decoder_latents = latents
+        if (isinstance(decoder_latent_noise_std, Tensor) or decoder_latent_noise_std > 0.0) and decoder_latent_noise_prob > 0.0:
+            shape = (latents.shape[0], 1, latents.shape[2], 1, 1)
+            scale = (
+                decoder_latent_noise_std.to(device=latents.device, dtype=torch.float32)
+                if isinstance(decoder_latent_noise_std, Tensor)
+                else latents.new_tensor(float(decoder_latent_noise_std), dtype=torch.float32)
+            )
+            sigma = torch.rand(shape, device=latents.device, dtype=torch.float32) * scale
+            if decoder_latent_noise_prob < 1.0:
+                sigma = sigma * (torch.rand(shape, device=latents.device) < float(decoder_latent_noise_prob)).float()
+            decoder_latents = latents + torch.randn_like(latents) * sigma.to(dtype=latents.dtype)
+        logits = self.decode(decoder_latents, output_shape=output_shape)
         return VideoVAEOutput(
             logits=logits,
             posterior_mean=mean,

@@ -7,9 +7,71 @@ the temporal bottleneck can be either full-rate or 2x downsampled.
 """
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+
+try:
+    from torch.nn.attention.flex_attention import (
+        create_block_mask as _create_flex_block_mask,
+        flex_attention as _flex_attention,
+    )
+    _HAS_FLEX_ATTENTION = True
+except Exception:  # pragma: no cover - fallback for older PyTorch
+    _create_flex_block_mask = None
+    _flex_attention = None
+    _HAS_FLEX_ATTENTION = False
+
+_SLIDING_WINDOW_BLOCK_MASK_CACHE: dict[tuple[int, int, int, str, int | None], Any] = {}
+_COMPILED_FLEX_ATTENTION: Any = None
+
+
+def _get_compiled_flex_attention() -> Any:
+    global _COMPILED_FLEX_ATTENTION
+    if _COMPILED_FLEX_ATTENTION is None and _flex_attention is not None:
+        _COMPILED_FLEX_ATTENTION = torch.compile(_flex_attention)
+    return _COMPILED_FLEX_ATTENTION
+
+
+def _get_sliding_window_block_mask(
+    *,
+    frames: int,
+    tokens_per_frame: int,
+    window_size: int,
+    device: torch.device,
+) -> Any | None:
+    if not _HAS_FLEX_ATTENTION or _create_flex_block_mask is None:
+        return None
+    if device.type != "cuda" or frames <= 1:
+        return None
+    seq_len = int(frames) * int(tokens_per_frame)
+    if seq_len < 128:
+        return None
+    key = (int(frames), int(tokens_per_frame), int(window_size), device.type, device.index)
+    cached = _SLIDING_WINDOW_BLOCK_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tpf = int(tokens_per_frame)
+    win_minus_1 = int(window_size) - 1
+
+    def _mask_mod(b: Tensor, h: Tensor, q_idx: Tensor, kv_idx: Tensor) -> Tensor:
+        q_f = q_idx // tpf
+        kv_f = kv_idx // tpf
+        return (kv_f <= q_f) & (kv_f >= q_f - win_minus_1)
+
+    with torch.inference_mode(False), torch.no_grad():
+        block_mask = _create_flex_block_mask(
+            _mask_mod,
+            B=None,
+            H=None,
+            Q_LEN=seq_len,
+            KV_LEN=seq_len,
+            device=device,
+        )
+    _SLIDING_WINDOW_BLOCK_MASK_CACHE[key] = block_mask
+    return block_mask
 
 from src.models.video_vae import (
     VIDEO_VAE_FRAME_HEIGHT,
@@ -76,25 +138,91 @@ def _validate_temporal_position_encoding(value: str) -> str:
     return value
 
 
+_LATENT_BOUND_CHOICES = ("none", "tanh", "rmsnorm")
+
+
+def _validate_latent_bound(value: str) -> str:
+    if value not in _LATENT_BOUND_CHOICES:
+        raise ValueError(f"latent_bound must be one of {_LATENT_BOUND_CHOICES}, got {value!r}")
+    return value
+
+
+def add_decoder_latent_noise(
+    latents: Tensor,
+    *,
+    noise_std: float | Tensor,
+    noise_prob: float = 1.0,
+) -> Tensor:
+    """Inject per-frame uniform Gaussian noise ``σ ~ U(0, noise_std)`` before decoding.
+
+    A fraction ``(1 - noise_prob)`` of frames remain clean (``σ = 0``) so the
+    decoder preserves exact oracle fidelity while hardening against diffusion drift.
+    Accepts a 0-D Tensor for ``noise_std`` to avoid ``torch.compile`` recompilations
+    when ramping noise magnitude across training steps.
+    """
+    if noise_prob <= 0.0:
+        return latents
+    if not isinstance(noise_std, Tensor):
+        if noise_std <= 0.0:
+            return latents
+        scale = latents.new_tensor(float(noise_std), dtype=torch.float32)
+    else:
+        scale = noise_std.to(device=latents.device, dtype=torch.float32)
+    shape = (latents.shape[0], 1, latents.shape[2], 1, 1)
+    sigma = torch.rand(shape, device=latents.device, dtype=torch.float32) * scale
+    if noise_prob < 1.0:
+        mask = (torch.rand(shape, device=latents.device) < float(noise_prob)).to(dtype=torch.float32)
+        sigma = sigma * mask
+    noise = torch.randn_like(latents) * sigma.to(dtype=latents.dtype)
+    return latents + noise
+
+
 def _validate_attention_backend(value: str) -> str:
     if value not in {"sdpa", "manual"}:
         raise ValueError("attention_backend must be 'sdpa' or 'manual'")
     return value
 
 
-def _apply_temporal_rope(x: Tensor, frame_positions: Tensor) -> Tensor:
+def _compute_temporal_rope_cos_sin(
+    *,
+    head_dim: int,
+    frame_positions: Tensor,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[Tensor, Tensor] | None:
+    rope_dim = head_dim - (head_dim % 2)
+    if rope_dim == 0:
+        return None
+    inv_freq = 1.0 / (
+        10000.0
+        ** (torch.arange(0, rope_dim, 2, device=device, dtype=torch.float32) / rope_dim)
+    )
+    angles = frame_positions.to(device=device, dtype=torch.float32).unsqueeze(1) * inv_freq.unsqueeze(0)
+    cos = angles.cos().repeat_interleave(2, dim=-1).to(dtype=dtype).unsqueeze(0).unsqueeze(0)
+    sin = angles.sin().repeat_interleave(2, dim=-1).to(dtype=dtype).unsqueeze(0).unsqueeze(0)
+    return cos, sin
+
+
+def _apply_temporal_rope(
+    x: Tensor,
+    frame_positions: Tensor,
+    *,
+    rope_cos_sin: tuple[Tensor, Tensor] | None = None,
+) -> Tensor:
     rope_dim = x.shape[-1] - (x.shape[-1] % 2)
     if rope_dim == 0:
         return x
+    if rope_cos_sin is None:
+        rope_cos_sin = _compute_temporal_rope_cos_sin(
+            head_dim=x.shape[-1],
+            frame_positions=frame_positions,
+            device=x.device,
+            dtype=x.dtype,
+        )
+    assert rope_cos_sin is not None
+    cos, sin = rope_cos_sin
     x_rope = x[..., :rope_dim]
     x_pass = x[..., rope_dim:]
-    inv_freq = 1.0 / (
-        10000.0
-        ** (torch.arange(0, rope_dim, 2, device=x.device, dtype=torch.float32) / rope_dim)
-    )
-    angles = frame_positions.to(device=x.device, dtype=torch.float32).unsqueeze(1) * inv_freq.unsqueeze(0)
-    cos = angles.cos().repeat_interleave(2, dim=-1).to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
-    sin = angles.sin().repeat_interleave(2, dim=-1).to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
     x_even = x_rope[..., 0::2]
     x_odd = x_rope[..., 1::2]
     x_rotated = torch.stack((-x_odd, x_even), dim=-1).flatten(-2)
@@ -129,30 +257,74 @@ class TemporalCausalSelfAttention(nn.Module):
         self.proj = nn.Linear(hidden_dim, hidden_dim)
         self.proj_drop = nn.Dropout(dropout)
 
-    def forward(self, x: Tensor, *, frame_positions: Tensor, attn_mask: Tensor) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        *,
+        frame_positions: Tensor | None,
+        attn_mask: Tensor | None,
+        block_mask: Any | None = None,
+        rope_cos_sin: tuple[Tensor, Tensor] | None = None,
+        past_key_value: tuple[Tensor, Tensor] | None = None,
+        max_cache_tokens: int = 0,
+        use_cache: bool = False,
+    ) -> Tensor | tuple[Tensor, tuple[Tensor, Tensor] | None]:
         batch_size, tokens, channels = x.shape
         qkv = self.qkv(x).reshape(batch_size, tokens, 3, self.num_heads, self.head_dim)
         qkv = qkv.permute(2, 0, 3, 1, 4)
         query, key, value = qkv.unbind(0)
-        if self.temporal_position_encoding == "rope":
-            query = _apply_temporal_rope(query, frame_positions)
-            key = _apply_temporal_rope(key, frame_positions)
-        if self.attention_backend == "sdpa":
+        if self.temporal_position_encoding == "rope" and frame_positions is not None:
+            query = _apply_temporal_rope(query, frame_positions, rope_cos_sin=rope_cos_sin)
+            key = _apply_temporal_rope(key, frame_positions, rope_cos_sin=rope_cos_sin)
+        if past_key_value is not None:
+            past_k, past_v = past_key_value
+            key = torch.cat((past_k.to(device=key.device, dtype=key.dtype), key), dim=2)
+            value = torch.cat((past_v.to(device=value.device, dtype=value.dtype), value), dim=2)
+
+        next_kv: tuple[Tensor, Tensor] | None = None
+        if use_cache and max_cache_tokens > 0:
+            next_kv = (
+                key[:, :, -max_cache_tokens:].detach(),
+                value[:, :, -max_cache_tokens:].detach(),
+            )
+
+        use_flex = (
+            self.attention_backend == "sdpa"
+            and block_mask is not None
+            and past_key_value is None
+            and _HAS_FLEX_ATTENTION
+            and _flex_attention is not None
+            and query.is_cuda
+            and (not self.training or self.attn_drop.p == 0.0)
+            and self.head_dim >= 16
+            and (self.head_dim & (self.head_dim - 1)) == 0
+        )
+        if use_flex:
+            if torch.compiler.is_compiling():
+                x = _flex_attention(query, key, value, block_mask=block_mask)
+            else:
+                x = _get_compiled_flex_attention()(query, key, value, block_mask=block_mask)
+        elif self.attention_backend == "sdpa":
+            sdpa_mask = (~attn_mask).unsqueeze(0).unsqueeze(0) if attn_mask is not None else None
             x = F.scaled_dot_product_attention(
                 query,
                 key,
                 value,
-                attn_mask=(~attn_mask).unsqueeze(0).unsqueeze(0),
+                attn_mask=sdpa_mask,
                 dropout_p=self.attn_drop.p if self.training else 0.0,
                 is_causal=False,
             )
         else:
             attn = (query * self.scale) @ key.transpose(-2, -1)
-            attn = attn.masked_fill(attn_mask.unsqueeze(0).unsqueeze(0), torch.finfo(attn.dtype).min)
+            if attn_mask is not None:
+                attn = attn.masked_fill(attn_mask.unsqueeze(0).unsqueeze(0), torch.finfo(attn.dtype).min)
             attn = self.attn_drop(attn.softmax(dim=-1))
             x = attn @ value
         x = x.transpose(1, 2).reshape(batch_size, tokens, channels)
-        return self.proj_drop(self.proj(x))
+        out = self.proj_drop(self.proj(x))
+        if use_cache:
+            return out, next_kv
+        return out
 
 
 class TemporalCausalTransformerLayer(nn.Module):
@@ -187,8 +359,33 @@ class TemporalCausalTransformerLayer(nn.Module):
             nn.Dropout(dropout),
         )
 
-    def forward(self, x: Tensor, *, frame_positions: Tensor, attn_mask: Tensor) -> Tensor:
-        x = x + self.attn(self.norm1(x), frame_positions=frame_positions, attn_mask=attn_mask)
+    def forward(
+        self,
+        x: Tensor,
+        *,
+        frame_positions: Tensor | None,
+        attn_mask: Tensor | None,
+        block_mask: Any | None = None,
+        rope_cos_sin: tuple[Tensor, Tensor] | None = None,
+        past_key_value: tuple[Tensor, Tensor] | None = None,
+        max_cache_tokens: int = 0,
+        use_cache: bool = False,
+    ) -> Tensor | tuple[Tensor, tuple[Tensor, Tensor] | None]:
+        attn_res = self.attn(
+            self.norm1(x),
+            frame_positions=frame_positions,
+            attn_mask=attn_mask,
+            block_mask=block_mask,
+            rope_cos_sin=rope_cos_sin,
+            past_key_value=past_key_value,
+            max_cache_tokens=max_cache_tokens,
+            use_cache=use_cache,
+        )
+        if use_cache:
+            attn_out, next_kv = attn_res
+            x = x + attn_out
+            return x + self.mlp(self.norm2(x)), next_kv
+        x = x + attn_res
         return x + self.mlp(self.norm2(x))
 
 
@@ -221,7 +418,7 @@ class TemporalCausalTransformer(nn.Module):
         self.max_temporal_positions = int(max_temporal_positions)
         self.temporal_pos = (
             nn.Parameter(torch.zeros(1, hidden_dim, self.max_temporal_positions, 1, 1))
-            if self.temporal_position_encoding == "learned"
+            if (self.temporal_position_encoding == "learned" and self.window_size > 1)
             else None
         )
         self.layers = nn.ModuleList(
@@ -254,23 +451,150 @@ class TemporalCausalTransformer(nn.Module):
         temporal_pos = self.temporal_pos[:, :, start_frame:end_frame]
         return x + temporal_pos.to(device=x.device, dtype=x.dtype)
 
+    def init_stream_state(self) -> dict[str, object]:
+        return {"kv": [None] * len(self.layers), "next_frame": 0}
+
+    def _forward_frame_local(self, x: Tensor) -> Tensor:
+        """Pure 2D per-frame spatial attention fast path when window_size == 1."""
+        batch_size, channels, frames, height, width = x.shape
+        tokens = x.permute(0, 2, 3, 4, 1).reshape(batch_size * frames, height * width, channels)
+        for layer in self.layers:
+            tokens = layer(
+                tokens,
+                frame_positions=None,
+                attn_mask=None,
+                block_mask=None,
+                rope_cos_sin=None,
+            )
+        tokens = self.norm(tokens)
+        return tokens.reshape(batch_size, frames, height, width, channels).permute(0, 4, 1, 2, 3)
+
     def forward(self, x: Tensor, *, start_frame: int = 0) -> Tensor:
         batch_size, channels, frames, height, width = x.shape
         if frames <= 0:
             return x
+        if self.window_size == 1:
+            return self._forward_frame_local(x)
         frame_positions = torch.arange(start_frame, start_frame + frames, device=x.device)
         x = self._add_learned_temporal_position(x, start_frame=start_frame)
         token_frame_positions = frame_positions.repeat_interleave(height * width)
-        attn_mask = _make_temporal_causal_window_mask_from_positions(
-            query_frame_positions=token_frame_positions,
-            key_frame_positions=token_frame_positions,
-            window_size=self.window_size,
+        head_dim = self.layers[0].attn.head_dim
+        rope_cos_sin = (
+            _compute_temporal_rope_cos_sin(
+                head_dim=head_dim,
+                frame_positions=token_frame_positions,
+                device=x.device,
+                dtype=x.dtype,
+            )
+            if self.temporal_position_encoding == "rope"
+            else None
+        )
+        can_use_flex = (
+            self.attention_backend == "sdpa"
+            and x.is_cuda
+            and _HAS_FLEX_ATTENTION
+            and (not self.training or self.layers[0].attn.attn_drop.p == 0.0)
+            and head_dim >= 16
+            and (head_dim & (head_dim - 1)) == 0
+        )
+        block_mask = (
+            _get_sliding_window_block_mask(
+                frames=frames,
+                tokens_per_frame=height * width,
+                window_size=self.window_size,
+                device=x.device,
+            )
+            if can_use_flex
+            else None
+        )
+        attn_mask = (
+            None
+            if block_mask is not None
+            else _make_temporal_causal_window_mask_from_positions(
+                query_frame_positions=token_frame_positions,
+                key_frame_positions=token_frame_positions,
+                window_size=self.window_size,
+            )
         )
         tokens = x.permute(0, 2, 3, 4, 1).reshape(batch_size, frames * height * width, channels)
         for layer in self.layers:
-            tokens = layer(tokens, frame_positions=token_frame_positions, attn_mask=attn_mask)
+            tokens = layer(
+                tokens,
+                frame_positions=token_frame_positions,
+                attn_mask=attn_mask,
+                block_mask=block_mask,
+                rope_cos_sin=rope_cos_sin,
+            )
         tokens = self.norm(tokens)
         return tokens.reshape(batch_size, frames, height, width, channels).permute(0, 4, 1, 2, 3)
+
+    def forward_stream(
+        self,
+        x_new: Tensor,
+        state: dict[str, object] | None = None,
+    ) -> tuple[Tensor, dict[str, object]]:
+        """Exact per-layer sliding-window KV-cached streaming forward pass."""
+        state = self.init_stream_state() if state is None else state
+        batch_size, channels, new_frames, height, width = x_new.shape
+        next_frame = int(state.get("next_frame", 0))
+        if new_frames <= 0:
+            return x_new, state
+        if self.window_size == 1:
+            out = self._forward_frame_local(x_new)
+            return out, {"kv": [None] * len(self.layers), "next_frame": next_frame + new_frames}
+
+        kv_list = state.get("kv")
+        if not isinstance(kv_list, list) or len(kv_list) != len(self.layers):
+            kv_list = [None] * len(self.layers)
+
+        tokens_per_frame = height * width
+        max_cache_tokens = max(self.window_size - 1, 0) * tokens_per_frame
+
+        x_new = self._add_learned_temporal_position(x_new, start_frame=next_frame)
+        query_frames = torch.arange(next_frame, next_frame + new_frames, device=x_new.device)
+        query_positions = query_frames.repeat_interleave(tokens_per_frame)
+        rope_cos_sin = (
+            _compute_temporal_rope_cos_sin(
+                head_dim=self.layers[0].attn.head_dim,
+                frame_positions=query_positions,
+                device=x_new.device,
+                dtype=x_new.dtype,
+            )
+            if self.temporal_position_encoding == "rope"
+            else None
+        )
+
+        # When streaming 1 new frame, every cached KV token is already within
+        # [next_frame - (window_size - 1), next_frame], so zero mask is needed!
+        attn_mask: Tensor | None = None
+        if new_frames > 1:
+            first_kv = kv_list[0]
+            past_tokens = int(first_kv[0].shape[2]) if first_kv is not None else 0
+            past_frames = past_tokens // tokens_per_frame
+            key_frames = torch.arange(next_frame - past_frames, next_frame + new_frames, device=x_new.device)
+            key_positions = key_frames.repeat_interleave(tokens_per_frame)
+            attn_mask = _make_temporal_causal_window_mask_from_positions(
+                query_frame_positions=query_positions,
+                key_frame_positions=key_positions,
+                window_size=self.window_size,
+            )
+
+        tokens = x_new.permute(0, 2, 3, 4, 1).reshape(batch_size, new_frames * tokens_per_frame, channels)
+        next_kv_list: list[tuple[Tensor, Tensor] | None] = []
+        for idx, layer in enumerate(self.layers):
+            tokens, next_kv = layer(
+                tokens,
+                frame_positions=query_positions,
+                attn_mask=attn_mask,
+                rope_cos_sin=rope_cos_sin,
+                past_key_value=kv_list[idx],
+                max_cache_tokens=max_cache_tokens,
+                use_cache=True,
+            )
+            next_kv_list.append(next_kv)
+        tokens = self.norm(tokens)
+        out = tokens.reshape(batch_size, new_frames, height, width, channels).permute(0, 4, 1, 2, 3)
+        return out, {"kv": next_kv_list, "next_frame": next_frame + new_frames}
 
 
 class LocalResidualBlock3D(nn.Module):
@@ -401,7 +725,7 @@ class StreamingCausalOverlappingPatchDecoder(nn.Module):
         return self._decode_features(x)
 
     def init_stream_state(self) -> dict[str, object]:
-        return {"features": None, "next_frame": 0}
+        return self.mixer.init_stream_state()
 
     def forward_stream(
         self,
@@ -412,27 +736,9 @@ class StreamingCausalOverlappingPatchDecoder(nn.Module):
         if latents.shape[2] == 0:
             empty = latents.new_empty((latents.shape[0], self.num_colors, 0, VIDEO_VAE_FRAME_HEIGHT, VIDEO_VAE_FRAME_WIDTH))
             return empty, state
-        next_frame = int(state.get("next_frame", 0))
         x_new = self._prepare_latents(latents)
-        new_frames = x_new.shape[2]
-        cached = state.get("features")
-        if cached is not None:
-            if not isinstance(cached, Tensor):
-                raise TypeError("decoder stream state features must be a tensor or None")
-            x = torch.cat((cached.to(device=x_new.device, dtype=x_new.dtype), x_new), dim=2)
-            start_frame = next_frame - cached.shape[2]
-        else:
-            x = x_new
-            start_frame = next_frame
-        mixed = self.mixer(x, start_frame=start_frame)
-        mixed_new = mixed[:, :, -new_frames:] if new_frames > 0 else mixed[:, :, :0]
+        mixed_new, next_state = self.mixer.forward_stream(x_new, state)
         logits = self._decode_features(mixed_new)
-
-        if self.context_frames > 0:
-            next_features = x[:, :, -self.context_frames :].detach()
-        else:
-            next_features = None
-        next_state = {"features": next_features, "next_frame": next_frame + new_frames}
         return logits, next_state
 
 
@@ -462,6 +768,10 @@ class VideoViTVAE(nn.Module):
         temporal_position_encoding: str = "learned",
         max_temporal_positions: int = 512,
         attention_backend: str = "sdpa",
+        latent_bound: str = "none",
+        latent_bound_scale: float = 4.0,
+        latent_min_logvar: float = -30.0,
+        latent_max_logvar: float = 10.0,
     ) -> None:
         super().__init__()
         if temporal_downsample not in (0, 1):
@@ -475,6 +785,11 @@ class VideoViTVAE(nn.Module):
             raise ValueError("decoder_attention_window must be > 0")
         if max_temporal_positions <= 0:
             raise ValueError("max_temporal_positions must be > 0")
+        latent_bound = _validate_latent_bound(latent_bound)
+        if latent_bound_scale <= 0.0:
+            raise ValueError("latent_bound_scale must be > 0")
+        if latent_min_logvar > latent_max_logvar:
+            raise ValueError("latent_min_logvar must be <= latent_max_logvar")
         self.num_colors = num_colors
         self.latent_channels = latent_channels
         self.temporal_downsample = temporal_downsample
@@ -482,6 +797,10 @@ class VideoViTVAE(nn.Module):
         self.architecture = "overlap-causal-stream"
         self.temporal_position_encoding = _validate_temporal_position_encoding(temporal_position_encoding)
         self.attention_backend = _validate_attention_backend(attention_backend)
+        self.latent_bound = latent_bound
+        self.latent_bound_scale = float(latent_bound_scale)
+        self.latent_min_logvar = float(latent_min_logvar)
+        self.latent_max_logvar = float(latent_max_logvar)
         self.patch_size = _HIERARCHICAL_PATCH_SIZE
         self.decoder_patch_size = _OVERLAP_DECODER_PATCH_SIZE
         self.latent_height = _downsampled_spatial_size(
@@ -561,6 +880,25 @@ class VideoViTVAE(nn.Module):
         self.spatial_pos = nn.Parameter(torch.zeros(1, self.hidden_dim, 1, self.latent_height, self.latent_width))
         nn.init.trunc_normal_(self.spatial_pos, std=0.02)
 
+    @property
+    def is_frame_local(self) -> bool:
+        return (
+            self.temporal_downsample == 0
+            and self.encoder_attention_window == 1
+            and self.decoder_attention_window == 1
+        )
+
+    def _project_posterior(self, encoded: Tensor) -> tuple[Tensor, Tensor]:
+        mean, logvar = self.encoder_out(encoded).chunk(2, dim=1)
+        if self.latent_bound == "tanh":
+            scale = self.latent_bound_scale
+            mean = scale * torch.tanh(mean / scale)
+        elif self.latent_bound == "rmsnorm":
+            rms = mean.float().pow(2).mean(dim=1, keepdim=True).add(1e-6).sqrt().to(dtype=mean.dtype)
+            mean = (mean / rms) * self.latent_bound_scale
+        logvar = torch.clamp(logvar, min=self.latent_min_logvar, max=self.latent_max_logvar)
+        return mean, logvar
+
     @staticmethod
     def kl_loss(mean: Tensor, logvar: Tensor) -> Tensor:
         return -0.5 * (1.0 + logvar - mean.square() - logvar.exp()).mean()
@@ -579,8 +917,9 @@ class VideoViTVAE(nn.Module):
         if predictive_pad_key not in state_dict:
             state_dict[predictive_pad_key] = self.predictive_latent_pad.detach().clone()
         state_dict.pop(f"{prefix}temporal_pos", None)
-        if self.temporal_position_encoding == "rope":
+        if self.temporal_position_encoding == "rope" or self.encoder_attention_window == 1:
             state_dict.pop(f"{prefix}encoder.temporal_pos", None)
+        if self.temporal_position_encoding == "rope" or self.decoder_attention_window == 1:
             state_dict.pop(f"{prefix}decoder.mixer.temporal_pos", None)
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
@@ -626,11 +965,10 @@ class VideoViTVAE(nn.Module):
             )
         x = self._add_spatial_position(x)
         x = self.encoder(x, start_frame=0)
-        mean, logvar = self.encoder_out(x).chunk(2, dim=1)
-        return mean, torch.clamp(logvar, min=-30.0, max=10.0)
+        return self._project_posterior(x)
 
     def init_encode_stream_state(self) -> dict[str, object]:
-        return {"features": None, "pending_video": None, "next_frame": 0}
+        return {"mixer_state": self.encoder.init_stream_state(), "pending_video": None}
 
     def encode_stream(
         self,
@@ -664,7 +1002,9 @@ class VideoViTVAE(nn.Module):
             if not isinstance(pending_video, Tensor):
                 raise TypeError("encoder stream state pending_video must be a tensor or None")
             video = torch.cat((pending_video.to(device=video.device, dtype=video.dtype), video), dim=2)
-        next_frame = int(state.get("next_frame", 0))
+        mixer_state = state.get("mixer_state")
+        if not isinstance(mixer_state, dict):
+            mixer_state = self.encoder.init_stream_state()
 
         if self.temporal_downsample == 1:
             if video.shape[2] % 2 != 0:
@@ -682,9 +1022,8 @@ class VideoViTVAE(nn.Module):
         if video.shape[2] == 0:
             empty = video.new_empty((video.shape[0], self.latent_channels, 0, self.latent_height, self.latent_width))
             next_state = {
-                "features": state.get("features"),
+                "mixer_state": mixer_state,
                 "pending_video": pending_video,
-                "next_frame": next_frame,
             }
             return empty, empty, next_state
 
@@ -703,31 +1042,15 @@ class VideoViTVAE(nn.Module):
                 f"expected {(self.latent_height, self.latent_width)}"
             )
         x_new = self._add_spatial_position(x_new)
-        new_frames = x_new.shape[2]
 
-        cached = state.get("features")
-        if cached is not None:
-            if not isinstance(cached, Tensor):
-                raise TypeError("encoder stream state features must be a tensor or None")
-            x = torch.cat((cached.to(device=x_new.device, dtype=x_new.dtype), x_new), dim=2)
-            start_frame = next_frame - cached.shape[2]
-        else:
-            x = x_new
-            start_frame = next_frame
-        encoded = self.encoder(x, start_frame=start_frame)
-        encoded_new = encoded[:, :, -new_frames:]
-        mean, logvar = self.encoder_out(encoded_new).chunk(2, dim=1)
+        encoded_new, next_mixer_state = self.encoder.forward_stream(x_new, mixer_state)
+        mean, logvar = self._project_posterior(encoded_new)
 
-        if self.encoder_context_frames > 0:
-            next_features = x[:, :, -self.encoder_context_frames :].detach()
-        else:
-            next_features = None
         next_state = {
-            "features": next_features,
+            "mixer_state": next_mixer_state,
             "pending_video": pending_video,
-            "next_frame": next_frame + new_frames,
         }
-        return mean, torch.clamp(logvar, min=-30.0, max=10.0), next_state
+        return mean, logvar, next_state
 
     def reparameterize(self, mean: Tensor, logvar: Tensor, sample_posterior: bool = True) -> Tensor:
         if not sample_posterior:
@@ -786,6 +1109,8 @@ class VideoViTVAE(nn.Module):
         *,
         max_drop_ratio: float = 0.3,
         sample_posterior: bool = True,
+        decoder_latent_noise_std: float | Tensor = 0.0,
+        decoder_latent_noise_prob: float = 1.0,
     ) -> VideoVAEPredictiveOutput:
         """Encode a prefix and decode a full sequence with learned future padding."""
         if video.ndim != 5:
@@ -814,6 +1139,12 @@ class VideoViTVAE(nn.Module):
             decoder_latents = torch.cat((latents, pad), dim=2)
         else:
             decoder_latents = latents
+        if isinstance(decoder_latent_noise_std, Tensor) or decoder_latent_noise_std > 0.0:
+            decoder_latents = add_decoder_latent_noise(
+                decoder_latents,
+                noise_std=decoder_latent_noise_std,
+                noise_prob=decoder_latent_noise_prob,
+            )
         logits = self.decode(decoder_latents, output_shape=output_shape)
         return VideoVAEPredictiveOutput(
             logits=logits,
@@ -832,6 +1163,8 @@ class VideoViTVAE(nn.Module):
         sample_posterior: bool = True,
         predictive_reconstruction: bool = False,
         predictive_max_drop_ratio: float = 0.3,
+        decoder_latent_noise_std: float | Tensor = 0.0,
+        decoder_latent_noise_prob: float = 1.0,
     ) -> VideoVAEOutput:
         """Accept one-hot palette frames ``(B, C, T, H, W)``."""
         if predictive_reconstruction:
@@ -839,6 +1172,8 @@ class VideoViTVAE(nn.Module):
                 video,
                 max_drop_ratio=predictive_max_drop_ratio,
                 sample_posterior=sample_posterior,
+                decoder_latent_noise_std=decoder_latent_noise_std,
+                decoder_latent_noise_prob=decoder_latent_noise_prob,
             )
         if video.ndim != 5:
             raise ValueError(f"Expected (B, C, T, H, W), got {tuple(video.shape)}")
@@ -847,7 +1182,16 @@ class VideoViTVAE(nn.Module):
         output_shape = (video.shape[2], video.shape[3], video.shape[4])
         mean, logvar = self.encode(video)
         latents = self.reparameterize(mean, logvar, sample_posterior=sample_posterior)
-        logits = self.decode(latents, output_shape=output_shape)
+        decoder_latents = (
+            add_decoder_latent_noise(
+                latents,
+                noise_std=decoder_latent_noise_std,
+                noise_prob=decoder_latent_noise_prob,
+            )
+            if (isinstance(decoder_latent_noise_std, Tensor) or decoder_latent_noise_std > 0.0)
+            else latents
+        )
+        logits = self.decode(decoder_latents, output_shape=output_shape)
         return VideoVAEOutput(
             logits=logits,
             posterior_mean=mean,

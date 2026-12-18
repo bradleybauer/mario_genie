@@ -193,6 +193,10 @@ def _build_model_from_config(config: dict, num_colors: int, device: torch.device
             temporal_position_encoding=str(_config_value(model_cfg, training_cfg, config, "vit_temporal_position_encoding", "rope")),
             max_temporal_positions=int(_config_value(model_cfg, training_cfg, config, "vit_max_temporal_positions", default_temporal_positions)),
             attention_backend=str(_config_value(model_cfg, training_cfg, config, "vit_attention_backend", "sdpa")),
+            latent_bound=str(_config_value(model_cfg, training_cfg, config, "latent_bound", "none")),
+            latent_bound_scale=float(_config_value(model_cfg, training_cfg, config, "latent_bound_scale", 4.0)),
+            latent_min_logvar=float(_config_value(model_cfg, training_cfg, config, "latent_min_logvar", -30.0)),
+            latent_max_logvar=float(_config_value(model_cfg, training_cfg, config, "latent_max_logvar", 10.0)),
         ).to(device)
     else:
         model = VideoVAE(**common_kwargs).to(device)

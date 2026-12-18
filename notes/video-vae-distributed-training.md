@@ -5,7 +5,7 @@
 Run from the repo root:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
+CUDA_VISIBLE_DEVICES=0,1 uv run accelerate launch \
   --multi_gpu \
   --num_processes 2 \
   --num_machines 1 \
@@ -18,7 +18,7 @@ CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
 
 ## Notes
 
-- The repo instruction is to use the `mario` conda environment, so the command uses `conda run -n mario`.
+- The repo uses `uv` for Python environments, so commands use `uv run`.
 - `--batch-size` in `scripts/train/train_video_vae.py` is local per process, not global. On 2 GPUs, `--batch-size 3` means global batch `6` before gradient accumulation.
 - Effective batch is:
 

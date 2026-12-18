@@ -345,6 +345,10 @@ def _build_model(
             temporal_position_encoding=str(model_config_value("vit_temporal_position_encoding", "rope")),
             max_temporal_positions=int(model_config_value("vit_max_temporal_positions", default_temporal_positions)),
             attention_backend=str(model_config_value("vit_attention_backend", "sdpa")),
+            latent_bound=str(model_config_value("latent_bound", "none")),
+            latent_bound_scale=float(model_config_value("latent_bound_scale", 4.0)),
+            latent_min_logvar=float(model_config_value("latent_min_logvar", -30.0)),
+            latent_max_logvar=float(model_config_value("latent_max_logvar", 10.0)),
         )
     return VideoVAE(**common_kwargs)
 

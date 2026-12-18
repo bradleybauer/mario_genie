@@ -121,3 +121,51 @@ def test_send_data_skips_when_no_sources_exist(tmp_path: Path) -> None:
 
     mock_ssh.assert_not_called()
     mock_rsync.assert_not_called()
+
+
+def test_send_data_dataset_and_only_latents_ram(tmp_path: Path) -> None:
+    worker = mock.Mock()
+    worker.project_dir = "/root/mario"
+    project_root = _make_project_root(tmp_path, "smb1/latents", "smb1/ram", "smb1/normalized")
+
+    with (
+        mock.patch.object(send_data, "PROJECT_ROOT", project_root),
+        mock.patch.object(send_data, "ssh") as mock_ssh,
+        mock.patch.object(send_data, "rsync_to") as mock_rsync,
+    ):
+        res = send_data.send_data(worker, dataset="smb1", only_latents_ram=True)
+
+    assert res == "latents, ram"
+    mock_ssh.assert_called_once_with(worker, "mkdir -p /root/mario/data/smb1", capture=True)
+    assert mock_rsync.call_count == 2
+    assert mock_rsync.call_args_list[0].args == (worker, str(project_root / "data/smb1/latents"), "/root/mario/data/smb1/")
+    assert mock_rsync.call_args_list[1].args == (worker, str(project_root / "data/smb1/ram"), "/root/mario/data/smb1/")
+
+
+def test_send_data_dataset_and_only_normalized(tmp_path: Path) -> None:
+    worker = mock.Mock()
+    worker.project_dir = "/root/mario"
+    project_root = _make_project_root(tmp_path, "smb1/latents", "smb1/ram", "smb1/normalized")
+
+    with (
+        mock.patch.object(send_data, "PROJECT_ROOT", project_root),
+        mock.patch.object(send_data, "ssh") as mock_ssh,
+        mock.patch.object(send_data, "rsync_to") as mock_rsync,
+    ):
+        res = send_data.send_data(worker, dataset="smb1", only_normalized=True)
+
+    assert res == "normalized"
+    mock_ssh.assert_called_once_with(worker, "mkdir -p /root/mario/data/smb1", capture=True)
+    assert mock_rsync.call_count == 1
+    assert mock_rsync.call_args_list[0].args == (worker, str(project_root / "data/smb1/normalized"), "/root/mario/data/smb1/")
+    assert "--exclude=*.sprite_mask.npy" not in mock_rsync.call_args_list[0].kwargs["extra_args"]
+
+    # Once packed .sprite_mask.bmz exists, exclude raw 191 GB .sprite_mask.npy automatically
+    (project_root / "data/smb1/normalized/ep0.sprite_mask.bmz").write_bytes(b"pk")
+    with (
+        mock.patch.object(send_data, "PROJECT_ROOT", project_root),
+        mock.patch.object(send_data, "ssh"),
+        mock.patch.object(send_data, "rsync_to") as mock_rsync2,
+    ):
+        send_data.send_data(worker, dataset="smb1", only_normalized=True)
+    assert "--exclude=*.sprite_mask.npy" in mock_rsync2.call_args_list[0].kwargs["extra_args"]

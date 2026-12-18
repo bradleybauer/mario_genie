@@ -15,6 +15,7 @@ Usage:
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -153,6 +154,20 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
+        "--raw-dir",
+        dest="raw_dirs",
+        type=Path,
+        action="append",
+        default=None,
+        help="Raw Mesen recording directory (repeat to combine multiple splits; default: data/raw).",
+    )
+    parser.add_argument(
+        "--palette-file",
+        type=Path,
+        default=None,
+        help="Optional .pal file path (defaults to smb1_palette.pal inside --raw-dir or data/raw).",
+    )
+    parser.add_argument(
         "--include-oam",
         action="store_true",
         help="Keep CPU RAM OAM shadow addresses $0200-$02FF in normalized RAM output.",
@@ -162,6 +177,16 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=DEFAULT_OUT_DIR,
         help="Directory where normalized .npz files and mapping JSONs are written.",
+    )
+    parser.add_argument(
+        "--extend-from",
+        type=Path,
+        default=None,
+        help=(
+            "Optional existing normalized dataset dir (e.g. data/normalized). "
+            "Hardlinks existing .npz/.sprite_mask.npy files and streams only --raw-dir "
+            "recordings in a single low-memory pass using the existing palette/action/RAM mappings."
+        ),
     )
     return parser.parse_args()
 
@@ -421,12 +446,14 @@ def probe_fps(avi_path: Path) -> float:
     return int(num) / int(den)
 
 
-def scan_raw_recordings() -> list[Path]:
-    """Find recording base paths in RAW_DIR (keyed by .ram.npy presence)."""
-    return [
-        Path(str(f).removesuffix(".ram.npy"))
-        for f in sorted(RAW_DIR.glob("*.ram.npy"))
-    ]
+def scan_raw_recordings(raw_dirs: list[Path] | None = None) -> list[Path]:
+    """Find recording base paths across ``raw_dirs`` (keyed by .ram.npy presence)."""
+    dirs = raw_dirs if raw_dirs else [RAW_DIR]
+    bases: list[Path] = []
+    for d in dirs:
+        for f in sorted(d.glob("*.ram.npy")):
+            bases.append(Path(str(f).removesuffix(".ram.npy")))
+    return bases
 
 
 def validate_recording_lengths(base: Path, frame_numbers: np.ndarray, actions: np.ndarray, ram: np.ndarray) -> None:
@@ -828,17 +855,241 @@ def filter_empty_recordings(bases: list[Path]) -> list[Path]:
     return valid_bases
 
 
+def _link_or_copy(src: Path, dst: Path) -> None:
+    if dst.exists():
+        return
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def run_extend_mode(
+    *,
+    base_norm_dir: Path,
+    raw_dirs: list[Path],
+    palette: np.ndarray,
+    out_dir: Path,
+) -> None:
+    """Extend an existing normalized dataset in one low-memory streaming pass (no temp cache)."""
+    from src.data.dataset_index import INDEX_VERSION, load_index, write_index
+
+    base_pal_info = json.loads((base_norm_dir / "palette.json").read_text())
+    base_pal_dist = json.loads((base_norm_dir / "palette_distribution.json").read_text())
+    base_act_info = json.loads((base_norm_dir / "actions.json").read_text())
+    base_ram_info = json.loads((base_norm_dir / "ram_addresses.json").read_text())
+
+    used_pal_sorted = [int(v) for v in base_pal_info["reduced_to_original_index"]]
+    pal_remap = np.full(len(palette), 255, dtype=np.uint8)
+    for new_i, old_i in enumerate(used_pal_sorted):
+        pal_remap[old_i] = new_i
+
+    used_act_sorted = [int(v) for v in base_act_info["reduced_to_original_value"]]
+    act_remap = np.full(256, 255, dtype=np.uint8)
+    for new_i, old_i in enumerate(used_act_sorted):
+        act_remap[old_i] = new_i
+
+    kept_cols = np.asarray([int(a) for a in base_ram_info["kept_addresses"]], dtype=np.int64)
+    ram_val_sets: list[set[int]] = [
+        set(int(v) for v in vals) for vals in base_ram_info["values_per_address"]
+    ]
+    reduced_pal_counts = np.asarray(base_pal_dist["counts"], dtype=np.int64)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1) Hardlink existing normalized .npz and .sprite_mask.npy files (zero extra disk, zero re-decode)
+    existing_index = load_index(base_norm_dir)
+    index_entries: dict[str, dict[str, Any]] = {}
+    if existing_index and isinstance(existing_index.get("files"), list):
+        for entry in existing_index["files"]:
+            index_entries[str(entry["filename"])] = dict(entry)
+
+    linked_npz = 0
+    linked_sm = 0
+    for src_npz in sorted(base_norm_dir.glob("*.npz")):
+        _link_or_copy(src_npz, out_dir / src_npz.name)
+        linked_npz += 1
+        src_sm = base_norm_dir / f"{src_npz.stem}.sprite_mask.npy"
+        if src_sm.is_file():
+            _link_or_copy(src_sm, out_dir / src_sm.name)
+            linked_sm += 1
+    CONSOLE.print(
+        f"[extend] Hardlinked {linked_npz} existing .npz and {linked_sm} .sprite_mask.npy from {base_norm_dir}"
+    )
+
+    # 2) Stream-normalize only new raw recordings (1 file in memory at a time, zero temp disk)
+    bases = scan_raw_recordings(raw_dirs)
+    bases = filter_empty_recordings(bases)
+    if not bases:
+        raise SystemExit(f"No valid new recordings found in {raw_dirs}")
+
+    rgb_lut = build_rgb_lut(palette)
+    new_written = 0
+    new_skipped = 0
+    new_frames = 0
+    t0 = time.perf_counter()
+
+    with build_progress() as progress:
+        task_id = progress.add_task("Streaming normalize (extend)", total=len(bases), rate=0.0)
+        for idx, base in enumerate(bases, start=1):
+            out_npz = out_dir / (base.name + ".npz")
+            frame_numbers = np.load(str(base) + ".frames.npy")
+            actions = np.load(str(base) + ".input.npy")
+            ram = np.load(str(base) + ".ram.npy")
+            try:
+                validate_recording_lengths(base, frame_numbers, actions, ram)
+            except ValueError as exc:
+                CONSOLE.print(f"[yellow]Skipping {base.name}: {exc}[/yellow]")
+                new_skipped += 1
+                progress.update(task_id, advance=1, rate=idx / max(time.perf_counter() - t0, 1e-6))
+                continue
+
+            frame_count = len(frame_numbers)
+            avi = Path(str(base) + ".avi")
+            try:
+                rgb, raw_audio, fps = decode_avi_and_audio(avi, frame_count)
+            except SkipRecordingError as exc:
+                CONSOLE.print(f"[yellow]Skipping {base.name}: {exc}[/yellow]")
+                new_skipped += 1
+                progress.update(task_id, advance=1, rate=idx / max(time.perf_counter() - t0, 1e-6))
+                continue
+
+            pal_idx = rgb_to_palette_indices(rgb, rgb_lut, palette)
+            del rgb
+            frames_out = pal_remap[pal_idx]
+            if np.any(frames_out == 255):
+                bad_cols = sorted(set(int(v) for v in np.unique(pal_idx[frames_out == 255]).tolist()))
+                raise RuntimeError(
+                    f"{base.name} contains palette index(es) {bad_cols} not in {base_norm_dir / 'palette.json'}"
+                )
+            frames_out = frames_out.astype(np.uint8, copy=False)
+            del pal_idx
+
+            actions_corr = corrected_per_frame_array(base, actions)
+            actions_out = act_remap[actions_corr]
+            if np.any(actions_out == 255):
+                bad_acts = sorted(set(int(v) for v in np.unique(actions_corr[actions_out == 255]).tolist()))
+                raise RuntimeError(
+                    f"{base.name} contains action byte(s) {bad_acts} not in {base_norm_dir / 'actions.json'}"
+                )
+            ram_out = corrected_selected_ram(base, ram, kept_cols)
+
+            # Update combined palette counts & RAM value vocabularies
+            reduced_pal_counts += np.bincount(frames_out.ravel(), minlength=len(used_pal_sorted))
+            for c_i in range(len(kept_cols)):
+                ram_val_sets[c_i].update(int(v) for v in np.unique(ram_out[:, c_i]).tolist())
+
+            audio_out, audio_lengths = frame_aligned_audio(raw_audio, frame_count, fps)
+            del raw_audio
+
+            np.savez_compressed(
+                str(out_npz),
+                frames=frames_out,
+                actions=actions_out,
+                ram=ram_out,
+                audio=audio_out,
+                audio_lengths=audio_lengths,
+                audio_sample_rate=np.int32(AUDIO_SAMPLE_RATE),
+                video_fps=np.float32(fps),
+            )
+            raw_sm = Path(str(base) + ".sprite_mask.npy")
+            if raw_sm.is_file():
+                _link_or_copy(raw_sm, out_dir / (base.name + ".sprite_mask.npy"))
+
+            index_entries[out_npz.name] = {
+                "filename": out_npz.name,
+                "arrays": [
+                    "frames",
+                    "actions",
+                    "ram",
+                    "audio",
+                    "audio_lengths",
+                    "audio_sample_rate",
+                    "video_fps",
+                ],
+                "frame_count": int(frames_out.shape[0]),
+                "frame_shape": [int(dim) for dim in frames_out.shape[1:]],
+                "audio_width": int(audio_out.shape[1]),
+                "audio_sample_rate": int(AUDIO_SAMPLE_RATE),
+                "video_fps": float(fps),
+                "ram_columns": int(ram_out.shape[1]),
+            }
+            new_written += 1
+            new_frames += int(frames_out.shape[0])
+            progress.update(task_id, advance=1, rate=idx / max(time.perf_counter() - t0, 1e-6))
+
+    # 3) Write merged metadata JSONs & dataset_index.json
+    total_pal_pixels = int(reduced_pal_counts.sum())
+    pal_probs = (
+        reduced_pal_counts.astype(np.float64) / total_pal_pixels
+        if total_pal_pixels > 0
+        else np.zeros_like(reduced_pal_counts, dtype=np.float64)
+    )
+    merged_pal_dist = {
+        "num_colors": len(used_pal_sorted),
+        "total_pixels": total_pal_pixels,
+        "counts": [int(v) for v in reduced_pal_counts.tolist()],
+        "probabilities": [float(v) for v in pal_probs.tolist()],
+    }
+    merged_ram_info = {
+        "num_addresses": int(len(kept_cols)),
+        "kept_addresses": kept_cols.tolist(),
+        "values_per_address": [sorted(s) for s in ram_val_sets],
+    }
+
+    for name, obj in [
+        ("palette.json", base_pal_info),
+        ("palette_distribution.json", merged_pal_dist),
+        ("actions.json", base_act_info),
+        ("ram_addresses.json", merged_ram_info),
+    ]:
+        with (out_dir / name).open("w") as handle:
+            json.dump(obj, handle, indent=2)
+
+    ds_index = {
+        "version": INDEX_VERSION,
+        "files": [index_entries[k] for k in sorted(index_entries.keys())],
+    }
+    idx_path = write_index(out_dir, ds_index)
+    total_combined_frames = sum(int(e["frame_count"]) for e in ds_index["files"])
+    CONSOLE.print(
+        f"[extend] Done in {time.perf_counter() - t0:.1f}s: "
+        f"{linked_npz} existing + {new_written} new (skipped {new_skipped}) = "
+        f"{len(ds_index['files'])} files, {total_combined_frames:,} frames total -> {out_dir} (index: {idx_path})"
+    )
+
+
 def main():
     args = parse_args()
     out_dir = args.output_dir.expanduser().resolve()
-    palette = load_palette(PALETTE_FILE)
-    bases = scan_raw_recordings()
+    raw_dirs = [p.expanduser().resolve() for p in (args.raw_dirs or [RAW_DIR])]
+    pal_file = args.palette_file.expanduser().resolve() if args.palette_file else None
+    if pal_file is None:
+        for d in raw_dirs:
+            cand = d / "smb1_palette.pal"
+            if cand.is_file():
+                pal_file = cand
+                break
+        if pal_file is None:
+            pal_file = PALETTE_FILE
+    palette = load_palette(pal_file)
+
+    if args.extend_from is not None:
+        run_extend_mode(
+            base_norm_dir=args.extend_from.expanduser().resolve(),
+            raw_dirs=raw_dirs,
+            palette=palette,
+            out_dir=out_dir,
+        )
+        return
+
+    bases = scan_raw_recordings(raw_dirs)
 
     if not bases:
-        print("No recordings found in", RAW_DIR, file=sys.stderr)
+        print("No recordings found in", ", ".join(str(d) for d in raw_dirs), file=sys.stderr)
         sys.exit(1)
 
-    CONSOLE.print(f"Found {len(bases)} recording(s) in {RAW_DIR}")
+    CONSOLE.print(f"Found {len(bases)} recording(s) across {len(raw_dirs)} dir(s): {', '.join(str(d) for d in raw_dirs)}")
     bases = filter_empty_recordings(bases)
 
     if not bases:

@@ -5,7 +5,6 @@ Used by both the DiT trainer and the play-world-model evaluation script.
 from __future__ import annotations
 
 import json
-import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -221,6 +220,10 @@ def load_video_vae(
             temporal_position_encoding=str(config_value(model_cfg, training_cfg, cfg, "vit_temporal_position_encoding", "rope")),
             max_temporal_positions=int(config_value(model_cfg, training_cfg, cfg, "vit_max_temporal_positions", default_temporal_positions)),
             attention_backend=str(config_value(model_cfg, training_cfg, cfg, "vit_attention_backend", "sdpa")),
+            latent_bound=str(config_value(model_cfg, training_cfg, cfg, "latent_bound", "none")),
+            latent_bound_scale=float(config_value(model_cfg, training_cfg, cfg, "latent_bound_scale", 4.0)),
+            latent_min_logvar=float(config_value(model_cfg, training_cfg, cfg, "latent_min_logvar", -30.0)),
+            latent_max_logvar=float(config_value(model_cfg, training_cfg, cfg, "latent_max_logvar", 10.0)),
         )
     else:
         vae = VideoVAE(**common_kwargs)
@@ -306,8 +309,8 @@ def denoise_future_segment(
     actions: torch.Tensor,
     ode_steps: int,
     ode_sampler: str = "heun",
-    action_cfg_scale: float = 1.0,
     autocast_ctx=nullcontext,
+    initial_noise: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Denoise one future latent via explicit flow ODE integration.
 
@@ -322,34 +325,26 @@ def denoise_future_segment(
         E.g. ``accelerator.autocast`` or
         ``lambda: torch.autocast(device_type="cuda", dtype=torch.bfloat16)``.
         Defaults to ``contextlib.nullcontext`` when no autocasting is applied.
+    initial_noise:
+        Optional pre-sampled initial noise tensor ``(B, C, 1, H, W)``.
     """
     batch, channels, ctx, height, width = history_latents.shape
-    future = torch.randn(
-        batch, channels, 1, height, width,
-        device=history_latents.device, dtype=history_latents.dtype,
-    )
-    action_cfg_scale = float(action_cfg_scale)
-    use_action_cfg = not math.isclose(action_cfg_scale, 1.0)
+    if initial_noise is not None:
+        future = initial_noise.to(device=history_latents.device, dtype=history_latents.dtype)
+    else:
+        future = torch.randn(
+            batch, channels, 1, height, width,
+            device=history_latents.device, dtype=history_latents.dtype,
+        )
 
     if not (hasattr(model, "encode_history") and hasattr(model, "decode_future")):
         def velocity_fn(current_future: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
             model_input = torch.cat((history_latents, current_future), dim=2)
             with autocast_ctx():
-                velocity_cond = model(
+                return model(
                     model_input,
                     actions,
                     t,
-                )
-                if not use_action_cfg:
-                    return velocity_cond
-                velocity_uncond = model(
-                    model_input,
-                    actions,
-                    t,
-                    action_cond_scale=0.0,
-                )
-                return velocity_uncond + action_cfg_scale * (
-                    velocity_cond - velocity_uncond
                 )
 
         return integrate_flow_ode(
@@ -360,33 +355,15 @@ def denoise_future_segment(
         )
 
     with autocast_ctx():
-        encoded_cond = model.encode_history(history_latents, actions[:, :ctx])
-        encoded_uncond = None
-        if use_action_cfg:
-            encoded_uncond = model.encode_history(
-                history_latents,
-                actions[:, :ctx],
-                action_cond_scale=0.0,
-            )
+        encoded_history = model.encode_history(history_latents, actions[:, :ctx])
+        if hasattr(model, "prepare_decode_cache"):
+            encoded_history = model.prepare_decode_cache(encoded_history, height=height, width=width)
 
     ode_sampler = normalize_flow_sampler(ode_sampler)
 
     def velocity_fn(current_future: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         with autocast_ctx():
-            velocity_cond = model.decode_future(current_future, actions, t, encoded_cond)
-            if not use_action_cfg:
-                return velocity_cond
-            assert encoded_uncond is not None
-            velocity_uncond = model.decode_future(
-                current_future,
-                actions,
-                t,
-                encoded_uncond,
-                action_cond_scale=0.0,
-            )
-            return velocity_uncond + action_cfg_scale * (
-                velocity_cond - velocity_uncond
-            )
+            return model.decode_future(current_future, actions, t, encoded_history)
 
     return integrate_flow_ode(
         future,

@@ -121,6 +121,7 @@ def _make_up_args(**overrides):
         "gpu": None,
         "all": False,
         "min_vram_gb": None,
+        "min_ram_gb": None,
         "min_dlp_per_dollar": None,
         "num_gpus": provision.DEFAULT_NUM_GPUS_ARG,
     }
@@ -579,6 +580,7 @@ class TestWait:
     @mock.patch("time.sleep")
     def test_timeout(self, mock_sleep, mock_inst, api_key, capsys):
         inst = _make_instance(iid=100, status="loading")
+        inst["status_msg"] = "271a891396ce: Pull complete\n"
         mock_inst.return_value = [inst]
         call_count = 0
 
@@ -590,7 +592,18 @@ class TestWait:
 
         with mock.patch("time.time", side_effect=advancing_time):
             result = provision._wait(api_key, [100], timeout=5)
+        out = capsys.readouterr().out
         assert result == []
+        assert "100 [loading: 271a891396ce: Pull complete]" in out
+        assert "provision.py down <id>" in out
+
+    def test_format_wait_status_handles_missing_and_long_messages(self):
+        assert provision._format_wait_status(None) == "not listed yet"
+        inst = {"actual_status": "loading", "status_msg": "\n  first line  \n" + ("x" * 100) + "\n"}
+        formatted = provision._format_wait_status(inst)
+        assert formatted.startswith("loading: ")
+        assert formatted.endswith("...")
+        assert len(formatted) == len("loading: ") + 80
 
 
 # ── cmd_update_config ────────────────────────────────────────────
@@ -645,6 +658,34 @@ class TestMain:
             provision.main()
         args = mock_up.call_args[0][1]
         assert args.disk == 200
+
+    @mock.patch.object(provision, "_api_key", return_value="k")
+    @mock.patch.object(provision, "cmd_up")
+    def test_up_min_ram_gb_and_alias(self, mock_up, mock_key):
+        with mock.patch("sys.argv", ["provision.py", "up", "--min-ram-gb", "256", "--sort", "ram"]):
+            provision.main()
+        args = mock_up.call_args[0][1]
+        assert args.min_ram_gb == 256
+        assert args.sort == "ram"
+
+        with mock.patch("sys.argv", ["provision.py", "up", "--min-ram", "512"]):
+            provision.main()
+        assert mock_up.call_args[0][1].min_ram_gb == 512
+
+    @mock.patch.object(provision, "_req", return_value={"offers": []})
+    def test_search_applies_min_ram_gb_and_sort_ram(self, mock_req, api_key):
+        provision._search(api_key, disk=50, sort="ram", min_ram_gb=256)
+        body = mock_req.call_args[1]["json"]
+        assert body["cpu_ram"] == {"gte": 256000}
+        assert body["order"] == [["cpu_ram", "desc"]]
+
+        provision._search(api_key, disk=50, sort="price", min_ram_gb=None, all_offers=True)
+        body_all = mock_req.call_args[1]["json"]
+        assert "cpu_ram" not in body_all
+
+    def test_cmd_up_rejects_nonpositive_min_ram(self, api_key):
+        with pytest.raises(SystemExit, match="Minimum RAM"):
+            provision.cmd_up(api_key, _make_up_args(min_ram_gb=0))
 
     @mock.patch.object(provision, "_api_key", return_value="k")
     @mock.patch.object(provision, "cmd_up")

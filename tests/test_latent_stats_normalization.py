@@ -26,6 +26,80 @@ def _load_module(module_name: str, file_path: Path):
     return module
 
 
+class _FakeStreamingVAE:
+    def init_encode_stream_state(self) -> dict[str, int]:
+        return {"calls": 0}
+
+    def encode_stream(
+        self,
+        one_hot: torch.Tensor,
+        state: dict[str, int],
+        *,
+        final: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
+        calls = int(state["calls"])
+        frame_count = int(one_hot.shape[2])
+        values = torch.arange(frame_count, dtype=one_hot.dtype, device=one_hot.device).view(1, 1, frame_count, 1, 1)
+        mean = values + calls * 10
+        logvar = values - 100 - calls * 10
+        return mean, logvar, {"calls": calls + 1}
+
+
+def test_encode_file_stores_latents_and_logvars(tmp_path: Path) -> None:
+    encode_latents = _load_module(
+        "encode_video_latents_script_encode", PROJECT_ROOT / "scripts" / "collect" / "encode_video_latents.py"
+    )
+
+    frames = np.zeros((5, 2, 2), dtype=np.uint8)
+    latents, logvars = encode_latents.encode_file(
+        _FakeStreamingVAE(),
+        frames,
+        num_colors=2,
+        batch_frames=2,
+        min_batch_frames=1,
+        onehot_dtype=torch.float32,
+        device=torch.device("cpu"),
+        autocast_ctx=torch.no_grad(),
+        auto_batch_shrink=True,
+    )
+
+    assert latents.dtype == np.float16
+    assert logvars.dtype == np.float16
+    assert latents.shape == (1, 5, 1, 1)
+    assert logvars.shape == latents.shape
+    np.testing.assert_array_equal(latents.reshape(-1), np.array([0, 1, 10, 11, 20], dtype=np.float16))
+    np.testing.assert_array_equal(logvars.reshape(-1), np.array([-100, -99, -110, -109, -120], dtype=np.float16))
+
+    out_path = tmp_path / "clip.npz"
+    np.savez_compressed(out_path, latents=latents, logvars=logvars, actions=np.zeros((5, 1), dtype=np.uint8))
+    assert encode_latents.latent_output_is_complete(out_path)
+
+    old_path = tmp_path / "old_clip.npz"
+    np.savez_compressed(old_path, latents=latents, actions=np.zeros((5, 1), dtype=np.uint8))
+    assert not encode_latents.latent_output_is_complete(old_path)
+
+
+def test_shard_paths_for_process() -> None:
+    encode_latents = _load_module(
+        "encode_video_latents_script_shard", PROJECT_ROOT / "scripts" / "collect" / "encode_video_latents.py"
+    )
+    paths = [Path(f"clip_{idx}.npz") for idx in range(7)]
+
+    assert encode_latents.shard_paths_for_process(paths, process_index=0, num_processes=3) == [
+        Path("clip_0.npz"),
+        Path("clip_3.npz"),
+        Path("clip_6.npz"),
+    ]
+    assert encode_latents.shard_paths_for_process(paths, process_index=1, num_processes=3) == [
+        Path("clip_1.npz"),
+        Path("clip_4.npz"),
+    ]
+    assert encode_latents.shard_paths_for_process(paths, process_index=2, num_processes=3) == [
+        Path("clip_2.npz"),
+        Path("clip_5.npz"),
+    ]
+
+
 def test_compute_latent_component_stats_schema(tmp_path: Path) -> None:
     encode_latents = _load_module(
         "encode_video_latents_script", PROJECT_ROOT / "scripts" / "collect" / "encode_video_latents.py"

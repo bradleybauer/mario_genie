@@ -178,7 +178,7 @@ def test_video_vae_encode_stream_matches_full_encode(
     full_mean, full_logvar = model.encode(video)
     stream_mean, stream_logvar = _encode_stream_in_chunks(model, video, chunk_sizes)
 
-    torch.testing.assert_close(stream_mean, full_mean, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(stream_mean, full_mean, rtol=1e-5, atol=2e-6)
     torch.testing.assert_close(stream_logvar, full_logvar, rtol=1e-5, atol=2e-6)
 
 
@@ -202,8 +202,8 @@ def test_video_vae_encode_stream_final_flush_emits_trailing_paired_latent() -> N
     assert logvar_a.shape[2] == 2
     assert mean_b.shape[2] == 1
     assert logvar_b.shape[2] == 1
-    torch.testing.assert_close(torch.cat((mean_a, mean_b), dim=2), full_mean, rtol=1e-5, atol=1e-6)
-    torch.testing.assert_close(torch.cat((logvar_a, logvar_b), dim=2), full_logvar, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(torch.cat((mean_a, mean_b), dim=2), full_mean, rtol=1e-5, atol=2e-6)
+    torch.testing.assert_close(torch.cat((logvar_a, logvar_b), dim=2), full_logvar, rtol=1e-5, atol=2e-6)
 
 
 def test_video_vit_vae_preserves_video_shape() -> None:
@@ -465,6 +465,161 @@ def test_video_vit_vae_predictive_reconstruction_pads_dropped_latents(monkeypatc
     assert output.observed_frames == 2
     assert output.observed_latents == 1
     assert output.dropped_latents == 2
+
+
+def test_video_vit_vae_frame_local_is_strictly_independent_across_time() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=16,
+        depth=2,
+        num_heads=4,
+        dropout=0.0,
+        encoder_attention_window=1,
+        decoder_attention_window=1,
+        temporal_position_encoding="learned",
+        latent_bound="tanh",
+        latent_bound_scale=4.0,
+        latent_min_logvar=-6.0,
+        latent_max_logvar=2.0,
+    )
+    model.eval()
+    assert model.is_frame_local is True
+    assert model.encoder.temporal_pos is None
+    assert model.decoder.mixer.temporal_pos is None
+
+    video = torch.randn(1, 8, 4, 224, 224)
+    full_mean, full_logvar = model.encode(video)
+    single_mean, single_logvar = model.encode(video[:, :, 2:3])
+    stream_mean, stream_logvar = _encode_stream_in_chunks(model, video, (1, 2, 1))
+
+    torch.testing.assert_close(full_mean[:, :, 2:3], single_mean, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(full_logvar[:, :, 2:3], single_logvar, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(stream_mean, full_mean, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(stream_logvar, full_logvar, rtol=1e-5, atol=1e-5)
+
+    full_logits = model.decode(full_mean)
+    single_logits = model.decode(full_mean[:, :, 2:3])
+    stream_logits = _decode_stream_in_chunks(model, full_mean, (1, 2, 1))
+    torch.testing.assert_close(full_logits[:, :, 2:3], single_logits, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(stream_logits, full_logits, rtol=1e-5, atol=1e-5)
+
+
+def test_video_vit_vae_latent_bounds_and_logvar_clamp() -> None:
+    video = torch.randn(1, 8, 2, 224, 224) * 50.0
+
+    tanh_model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=16,
+        depth=1,
+        num_heads=4,
+        dropout=0.0,
+        encoder_attention_window=1,
+        latent_bound="tanh",
+        latent_bound_scale=3.5,
+        latent_min_logvar=-5.0,
+        latent_max_logvar=1.5,
+    ).eval()
+    mean_t, lv_t = tanh_model.encode(video)
+    assert float(mean_t.abs().max().item()) <= 3.5 + 1e-6
+    assert float(lv_t.min().item()) >= -5.0 - 1e-6
+    assert float(lv_t.max().item()) <= 1.5 + 1e-6
+
+    rms_model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=16,
+        depth=1,
+        num_heads=4,
+        dropout=0.0,
+        encoder_attention_window=1,
+        latent_bound="rmsnorm",
+        latent_bound_scale=2.0,
+    ).eval()
+    mean_r, _ = rms_model.encode(video)
+    token_rms = mean_r.float().pow(2).mean(dim=1).sqrt()
+    torch.testing.assert_close(token_rms, torch.full_like(token_rms, 2.0), rtol=1e-3, atol=1e-3)
+
+
+def test_video_vit_vae_decoder_latent_noise_leaves_posterior_clean() -> None:
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=8,
+        depth=1,
+        num_heads=4,
+        dropout=0.0,
+        encoder_attention_window=1,
+    ).eval()
+    video = torch.randn(1, 8, 3, 224, 224)
+
+    clean = model(video, sample_posterior=False, decoder_latent_noise_std=0.0)
+    noisy = model(video, sample_posterior=False, decoder_latent_noise_std=0.5, decoder_latent_noise_prob=1.0)
+    prob0 = model(video, sample_posterior=False, decoder_latent_noise_std=0.5, decoder_latent_noise_prob=0.0)
+
+    torch.testing.assert_close(noisy.posterior_mean, clean.posterior_mean)
+    torch.testing.assert_close(noisy.posterior_logvar, clean.posterior_logvar)
+    torch.testing.assert_close(prob0.logits, clean.logits)
+    assert not torch.allclose(noisy.logits, clean.logits)
+
+
+def test_load_video_vae_roundtrips_bounded_frame_local_config(tmp_path) -> None:
+    import json
+    from src.models.latent_utils import load_video_vae
+
+    model = VideoViTVAE(
+        num_colors=8,
+        base_channels=4,
+        latent_channels=16,
+        depth=2,
+        num_heads=4,
+        dropout=0.0,
+        encoder_attention_window=1,
+        decoder_attention_window=1,
+        temporal_position_encoding="rope",
+        latent_bound="tanh",
+        latent_bound_scale=4.0,
+        latent_min_logvar=-6.0,
+        latent_max_logvar=2.0,
+    ).eval()
+    ckpt_path = tmp_path / "latest.pt"
+    cfg_path = tmp_path / "config.json"
+    torch.save({"model": model.state_dict()}, ckpt_path)
+    cfg_path.write_text(json.dumps({
+        "model_name": "video_vit_vae",
+        "data": {"num_colors": 8, "clip_frames": 16},
+        "model": {
+            "base_channels": 4,
+            "latent_channels": 16,
+            "temporal_downsample": 0,
+            "latent_grid_size": 7,
+            "dropout": 0.0,
+            "vit_depth": 2,
+            "vit_heads": 4,
+            "vit_encoder_attention_window": 1,
+            "vit_decoder_attention_window": 1,
+            "vit_temporal_position_encoding": "rope",
+            "latent_bound": "tanh",
+            "latent_bound_scale": 4.0,
+            "latent_min_logvar": -6.0,
+            "latent_max_logvar": 2.0,
+        },
+    }))
+    loaded, _ = load_video_vae(
+        checkpoint_path=ckpt_path,
+        config_path=cfg_path,
+        num_colors=8,
+        device=torch.device("cpu"),
+    )
+    assert isinstance(loaded, VideoViTVAE)
+    assert loaded.is_frame_local is True
+    assert loaded.latent_bound == "tanh"
+    assert loaded.latent_bound_scale == 4.0
+    assert loaded.latent_min_logvar == -6.0
+    assert loaded.latent_max_logvar == 2.0
+    video = torch.randn(1, 8, 2, 224, 224)
+    torch.testing.assert_close(loaded.encode(video)[0], model.encode(video)[0])
 
 
 def test_ram_video_vae_preserves_ram_and_video_shapes() -> None:

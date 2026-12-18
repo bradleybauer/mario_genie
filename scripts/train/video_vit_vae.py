@@ -54,6 +54,31 @@ def add_model_specific_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Number of decoder latent timesteps visible to each timestep for causal decoder variants. Defaults to --vit-encoder-attention-window.",
     )
+    parser.add_argument(
+        "--latent-bound",
+        type=str,
+        default="none",
+        choices=["none", "tanh", "rmsnorm"],
+        help="Optional bounding nonlinearity applied to posterior mean (none, tanh, rmsnorm).",
+    )
+    parser.add_argument(
+        "--latent-bound-scale",
+        type=float,
+        default=4.0,
+        help="Scale for --latent-bound (tanh outputs in (-scale, +scale); rmsnorm fixes per-token RMS to scale).",
+    )
+    parser.add_argument(
+        "--latent-min-logvar",
+        type=float,
+        default=-30.0,
+        help="Lower clamp on posterior logvar (e.g. -6.0 enforces std >= 0.05).",
+    )
+    parser.add_argument(
+        "--latent-max-logvar",
+        type=float,
+        default=10.0,
+        help="Upper clamp on posterior logvar.",
+    )
 
 
 def validate_model_specific_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -76,6 +101,10 @@ def validate_model_specific_args(parser: argparse.ArgumentParser, args: argparse
         parser.error("--vit-encoder-attention-window must be > 0")
     if args.vit_decoder_attention_window is not None and args.vit_decoder_attention_window <= 0:
         parser.error("--vit-decoder-attention-window must be > 0")
+    if args.latent_bound_scale <= 0.0:
+        parser.error("--latent-bound-scale must be > 0")
+    if args.latent_min_logvar > args.latent_max_logvar:
+        parser.error("--latent-min-logvar must be <= --latent-max-logvar")
 
 
 def _latent_clip_frames(args: argparse.Namespace) -> int:
@@ -102,6 +131,10 @@ def build_model_kwargs(args: argparse.Namespace, *, num_colors: int) -> dict[str
         "temporal_position_encoding": args.vit_temporal_position_encoding,
         "max_temporal_positions": _latent_clip_frames(args),
         "attention_backend": args.vit_attention_backend,
+        "latent_bound": args.latent_bound,
+        "latent_bound_scale": args.latent_bound_scale,
+        "latent_min_logvar": args.latent_min_logvar,
+        "latent_max_logvar": args.latent_max_logvar,
     }
 
 
@@ -150,6 +183,15 @@ def build_model_config(
             "vit_attention_backend": str(args.vit_attention_backend),
             "vit_streaming_encoder_context_frames": int(args.vit_depth) * (int(args.vit_encoder_attention_window) - 1),
             "vit_streaming_decoder_context_frames": int(args.vit_depth) * (int(args.vit_decoder_attention_window or args.vit_encoder_attention_window) - 1),
+            "latent_bound": str(args.latent_bound),
+            "latent_bound_scale": float(args.latent_bound_scale),
+            "latent_min_logvar": float(args.latent_min_logvar),
+            "latent_max_logvar": float(args.latent_max_logvar),
+            "is_frame_local": (
+                int(args.temporal_downsample) == 0
+                and int(args.vit_encoder_attention_window) == 1
+                and int(args.vit_decoder_attention_window or args.vit_encoder_attention_window) == 1
+            ),
         }
     )
     return config

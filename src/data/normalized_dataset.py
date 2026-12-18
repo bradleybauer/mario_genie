@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import concurrent.futures
+import io
 import json
 import math
 import sys
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from numpy.lib import format as np_format
 import torch
 from rich.console import Console
 from rich.progress import (
@@ -72,6 +76,88 @@ def load_palette_info(data_dir: str | Path) -> dict[str, Any]:
 def load_palette_tensor(data_dir: str | Path) -> torch.Tensor:
     palette_info = load_palette_info(data_dir)
     return torch.tensor(palette_info["colors_rgb"], dtype=torch.float32) / 255.0
+
+
+def _read_exact(stream: io.BufferedIOBase, nbytes: int) -> bytearray:
+    buf = bytearray(nbytes)
+    view = memoryview(buf)
+    offset = 0
+    while offset < nbytes:
+        chunk = stream.read(nbytes - offset)
+        if not chunk:
+            raise EOFError(f"Unexpected EOF while reading {nbytes} bytes (got {offset})")
+        end = offset + len(chunk)
+        view[offset:end] = chunk
+        offset = end
+    return buf
+
+
+def _skip_stream_bytes(stream: Any, nbytes: int, *, seekable: bool) -> None:
+    if nbytes <= 0:
+        return
+    if seekable:
+        stream.seek(nbytes, io.SEEK_CUR)
+        return
+    chunk_size = 1 << 20  # 1 MiB streaming skip buffer (never allocates full array)
+    remaining = nbytes
+    while remaining > 0:
+        skipped = stream.read(min(remaining, chunk_size))
+        if not skipped:
+            raise EOFError(f"Unexpected EOF while skipping {nbytes} bytes ({remaining} remaining)")
+        remaining -= len(skipped)
+
+
+def _read_npy_header(stream: Any) -> tuple[tuple[int, ...], bool, np.dtype]:
+    version = np_format.read_magic(stream)
+    if version == (1, 0):
+        return np_format.read_array_header_1_0(stream)
+    if version in ((2, 0), (3, 0)):
+        return np_format.read_array_header_2_0(stream)
+    raise ValueError(f"Unsupported .npy format version: {version}")
+
+
+def _read_npz_array_slice(
+    zf: zipfile.ZipFile,
+    array_name: str,
+    start_idx: int,
+    end_idx: int,
+) -> np.ndarray:
+    """Read ``arr[start_idx:end_idx]`` from a .npz member without decompressing the full array."""
+    member_name = f"{array_name}.npy"
+    info = zf.getinfo(member_name)
+    is_stored = info.compress_type == zipfile.ZIP_STORED
+    with zf.open(info, "r") as stream:
+        shape, fortran_order, dtype = _read_npy_header(stream)
+        if fortran_order or dtype.hasobject or len(shape) == 0:
+            with zf.open(info, "r") as full_stream:
+                arr = np_format.read_array(full_stream, allow_pickle=False)
+            return np.asarray(arr[start_idx:end_idx])
+        total_rows = int(shape[0])
+        s = max(0, min(int(start_idx), total_rows))
+        e = max(s, min(int(end_idx), total_rows))
+        row_elems = int(math.prod(shape[1:]))
+        row_bytes = row_elems * int(dtype.itemsize)
+        _skip_stream_bytes(stream, s * row_bytes, seekable=is_stored)
+        raw = _read_exact(stream, (e - s) * row_bytes)
+    return np.frombuffer(raw, dtype=dtype).reshape((e - s, *shape[1:])).copy()
+
+
+def save_packed_sprite_mask(path: Path, mask: np.ndarray) -> None:
+    """Save a boolean ``(T, H, W)`` sprite mask as a bit-packed compressed ``.bmz`` archive."""
+    mask_bool = np.asarray(mask, dtype=np.bool_)
+    if mask_bool.ndim != 3:
+        raise ValueError(f"Expected 3D sprite mask (T, H, W), got shape {mask_bool.shape}")
+    packed = np.packbits(mask_bool, axis=-1)
+    width = np.int32(mask_bool.shape[2])
+    with path.open("wb") as handle:
+        np.savez_compressed(handle, packed=packed, width=width)
+
+
+def _unpack_sprite_mask_slice(packed_slice: np.ndarray, width: int) -> np.ndarray:
+    unpacked = np.unpackbits(packed_slice, axis=-1)
+    if unpacked.shape[-1] != width:
+        unpacked = unpacked[..., :width]
+    return unpacked.astype(np.bool_, copy=False)
 
 
 def _resolve_sequence_length(
@@ -250,6 +336,31 @@ def _index_normalized_file(
         return file_idx, 0, [], None, None, None, None, f"{path.name}: {exc}", None, None, None, None, None, None
 
 
+def _balanced_shard_file_indices(
+    frame_counts: list[int],
+    *,
+    shard_rank: int,
+    num_shards: int,
+) -> list[int]:
+    """Assign files to ``num_shards`` ranks via greedy longest-first bin packing.
+
+    Preserves ascending file order within each rank while keeping total frame
+    counts nearly identical across ranks.
+    """
+    if num_shards <= 1:
+        return list(range(len(frame_counts)))
+    if not (0 <= shard_rank < num_shards):
+        raise ValueError(f"shard_rank={shard_rank} must be in [0, {num_shards})")
+    order = sorted(range(len(frame_counts)), key=lambda i: (-frame_counts[i], i))
+    bin_totals = [0] * num_shards
+    bins: list[list[int]] = [[] for _ in range(num_shards)]
+    for file_idx in order:
+        target_rank = min(range(num_shards), key=lambda r: (bin_totals[r], len(bins[r]), r))
+        bins[target_rank].append(file_idx)
+        bin_totals[target_rank] += frame_counts[file_idx]
+    return sorted(bins[shard_rank])
+
+
 class NormalizedSequenceDataset(Dataset):
     def __init__(
         self,
@@ -267,12 +378,20 @@ class NormalizedSequenceDataset(Dataset):
         seed: int = 42,
         num_workers: int | None = None,
         system_info: dict[str, Any] | None = None,
+        shard_rank: int = 0,
+        num_shards: int = 1,
     ) -> None:
         super().__init__()
         if clip_frames <= 0:
             raise ValueError("clip_frames must be positive")
         if stride <= 0:
             raise ValueError("stride must be positive")
+        if num_shards < 1:
+            raise ValueError("num_shards must be >= 1")
+        if not (0 <= shard_rank < num_shards):
+            raise ValueError(f"shard_rank={shard_rank} must be in [0, {num_shards})")
+        self.shard_rank = int(shard_rank)
+        self.num_shards = int(num_shards)
 
         if num_workers is None:
             num_workers = get_effective_cpu_count(system_info)
@@ -287,10 +406,18 @@ class NormalizedSequenceDataset(Dataset):
         self.include_ram = include_ram
         self.include_sprite_masks = include_sprite_masks
         self.stride = stride
+        self._ram_frame_step = stride if (clip_frames == 1 and stride > 1) else 1
         self.data_files = sorted(self.data_dir.glob("*.npz"))
-        self.samples: list[tuple[int, int]] = []
-        self._npz_cache: dict[int, np.lib.npyio.NpzFile] = {}
+        self._sample_offsets: np.ndarray = np.zeros(1, dtype=np.int64)
+        self._subset_samples: np.ndarray | None = None
+        self._num_samples: int = 0
+        self._zip_cache: OrderedDict[int, zipfile.ZipFile] = OrderedDict()
+        self._zip_cache_max: int = 32
+        self._bmz_cache: OrderedDict[int, tuple[zipfile.ZipFile, int]] = OrderedDict()
+        self._bmz_cache_max: int = 32
+        self._frames_sidecar_cache: dict[int, np.ndarray | None] = {}
         self._sprite_mask_cache: dict[int, np.ndarray | None] = {}
+        self._packed_sprite_masks_by_file: list[tuple[np.ndarray, int] | None] | None = None
         self.frames_by_file: list[np.ndarray] | None = None
         self.actions_by_file: list[np.ndarray] | None = None
         self.audio_by_file: list[np.ndarray] | None = None
@@ -321,7 +448,8 @@ class NormalizedSequenceDataset(Dataset):
         frame_shapes: list[tuple[int, ...] | None] = [None] * self.num_files
 
         available = get_available_memory(system_info)
-        headroom = 2 * 2**30
+        headroom = max(2 * 2**30, 4 * 2**30 * self.num_shards if self.num_shards > 1 else 2 * 2**30)
+        per_rank_ram_budget = max(available - headroom, 0) // self.num_shards if available > 0 else 0
         load_during_index = False
         use_live_progress = Progress is not None and sys.stdout.isatty()
 
@@ -359,16 +487,13 @@ class NormalizedSequenceDataset(Dataset):
                     audio_widths[file_idx] = entry["audio_width"]
                 audio_sample_rates[file_idx] = entry.get("audio_sample_rate")
                 video_fps_values[file_idx] = entry.get("video_fps")
-
-                if fc >= clip_frames:
-                    self.samples.extend(
-                        (file_idx, start) for start in range(0, fc - clip_frames + 1, stride)
-                    )
         else:
             # ── Slow path: open every .npz to discover metadata ──────────
             # Conservative gate: avoid a second pass only when disk size is comfortably below RAM budget.
             load_during_index = (
-                available > 0
+                self.num_shards == 1
+                and self._ram_frame_step == 1
+                and available > 0
                 and self.dataset_bytes < max(available - headroom, 0) * 0.5
             )
             if load_during_index:
@@ -438,7 +563,6 @@ class NormalizedSequenceDataset(Dataset):
                                 index_errors.append(error)
                             else:
                                 frame_counts[file_idx] = frame_count
-                                self.samples.extend(samples)
                                 audio_widths[file_idx] = audio_width
                                 audio_sample_rates[file_idx] = audio_sample_rate
                                 video_fps_values[file_idx] = video_fps
@@ -481,7 +605,6 @@ class NormalizedSequenceDataset(Dataset):
                             index_errors.append(error)
                         else:
                             frame_counts[file_idx] = frame_count
-                            self.samples.extend(samples)
                             audio_widths[file_idx] = audio_width
                             audio_sample_rates[file_idx] = audio_sample_rate
                             video_fps_values[file_idx] = video_fps
@@ -523,14 +646,12 @@ class NormalizedSequenceDataset(Dataset):
         if len(valid_files) < self.num_files:
             skipped = self.num_files - len(valid_files)
             _log(f"Dropped {skipped} file(s) with no usable frames")
-            old_to_new = {old: new for new, old in enumerate(valid_files)}
             self.data_files = [self.data_files[i] for i in valid_files]
             frame_counts = [frame_counts[i] for i in valid_files]
             audio_widths = [audio_widths[i] for i in valid_files]
             audio_sample_rates = [audio_sample_rates[i] for i in valid_files]
             video_fps_values = [video_fps_values[i] for i in valid_files]
             frame_shapes = [frame_shapes[i] for i in valid_files]
-            self.samples = [(old_to_new[file_idx], start_idx) for file_idx, start_idx in self.samples]
             if self.frames_by_file is not None:
                 self.frames_by_file = [self.frames_by_file[i] for i in valid_files]
             if self.actions_by_file is not None:
@@ -543,11 +664,55 @@ class NormalizedSequenceDataset(Dataset):
                 self.ram_by_file = [self.ram_by_file[i] for i in valid_files]
             self.num_files = len(self.data_files)
 
-        _log(f"Indexing complete. Collected {len(self.samples):,} windows before filtering/sort.")
-        _log("Sorting sample index...")
-        sort_start = time.time()
-        self.samples.sort()
-        _log(f"Sorted {len(self.samples):,} windows in {time.time() - sort_start:.1f}s")
+        # In multi-GPU DDP, shard episodes across ranks when full replication
+        # would exceed available host RAM, keeping 1x total RAM across all ranks.
+        if self.num_shards > 1 and self.num_files >= self.num_shards:
+            shape_probe = next((shape for shape in frame_shapes if shape is not None), None)
+            stored_frames_est = sum(
+                (fc + self._ram_frame_step - 1) // self._ram_frame_step for fc in frame_counts
+            )
+            est_frame_bytes = (
+                stored_frames_est * int(math.prod(shape_probe))
+                if (self.include_frames and shape_probe is not None)
+                else 0
+            )
+            est_mask_bytes = (
+                stored_frames_est * ((self.frame_height or 224) * (((self.frame_width or 224) + 7) // 8))
+                if self.include_sprite_masks
+                else 0
+            )
+            if per_rank_ram_budget > 0 and (est_frame_bytes + est_mask_bytes) >= int(per_rank_ram_budget * 0.75):
+                keep = _balanced_shard_file_indices(
+                    frame_counts,
+                    shard_rank=self.shard_rank,
+                    num_shards=self.num_shards,
+                )
+                self.data_files = [self.data_files[i] for i in keep]
+                frame_counts = [frame_counts[i] for i in keep]
+                audio_widths = [audio_widths[i] for i in keep]
+                audio_sample_rates = [audio_sample_rates[i] for i in keep]
+                video_fps_values = [video_fps_values[i] for i in keep]
+                frame_shapes = [frame_shapes[i] for i in keep]
+                self.num_files = len(self.data_files)
+                _log(
+                    f"[dataset:shard {self.shard_rank}/{self.num_shards}] "
+                    f"Assigned {self.num_files:,} balanced files ({sum(frame_counts):,} frames) "
+                    f"to fit all ranks in RAM ({per_rank_ram_budget / 2**30:.1f} GB budget/rank)."
+                )
+
+        # Compact O(num_files) prefix-sum sample index (~6 KB vs ~380 MB for 3.3M Python tuples)
+        windows_per_file = np.array(
+            [
+                ((fc - self.clip_frames) // self.stride + 1) if fc >= self.clip_frames else 0
+                for fc in frame_counts
+            ],
+            dtype=np.int64,
+        )
+        self._sample_offsets = np.empty(self.num_files + 1, dtype=np.int64)
+        self._sample_offsets[0] = 0
+        np.cumsum(windows_per_file, out=self._sample_offsets[1:])
+        self._num_samples = int(self._sample_offsets[-1])
+        _log(f"Indexing complete. Collected {self._num_samples:,} windows across {self.num_files:,} files.")
 
         if self.include_audio:
             widths = [width for width in audio_widths if width is not None]
@@ -570,11 +735,13 @@ class NormalizedSequenceDataset(Dataset):
             ]
             self.video_fps_by_file = video_fps_values
 
-        if subset_n > 0 and subset_n < len(self.samples):
+        if subset_n > 0 and subset_n < self._num_samples:
             rng = np.random.default_rng(seed)
-            indices = rng.choice(len(self.samples), size=subset_n, replace=False)
-            self.samples = [self.samples[int(idx)] for idx in indices]
-            self.samples.sort()
+            indices = np.sort(rng.choice(self._num_samples, size=subset_n, replace=False))
+            file_idxs = np.searchsorted(self._sample_offsets, indices, side="right") - 1
+            start_idxs = (indices - self._sample_offsets[file_idxs]) * self.stride
+            self._subset_samples = np.stack((file_idxs, start_idxs), axis=1).astype(np.int32)
+            self._num_samples = int(self._subset_samples.shape[0])
 
         shape_sample = next((shape for shape in frame_shapes if shape is not None), None)
         if shape_sample is not None:
@@ -584,6 +751,9 @@ class NormalizedSequenceDataset(Dataset):
             self.frame_width = self.frame_size
 
         self.total_frames = sum(frame_counts)
+        ram_stored_frames = sum(
+            (fc + self._ram_frame_step - 1) // self._ram_frame_step for fc in frame_counts
+        )
         self.dataset_bytes = sum(path.stat().st_size for path in self.data_files)
 
         if self.total_frames > 0:
@@ -593,53 +763,53 @@ class NormalizedSequenceDataset(Dataset):
                 if shape_sample is None:
                     raise RuntimeError("Could not determine frame shape during indexing")
                 # Normalized frames are palette indices stored as uint8.
-                total_bytes += self.total_frames * int(math.prod(shape_sample))
+                total_bytes += ram_stored_frames * int(math.prod(shape_sample))
 
             if self.include_actions:
                 if self.actions_by_file is not None:
                     first_actions = next((arr for arr in self.actions_by_file if arr is not None), None)
                     if first_actions is not None:
-                        total_bytes += self.total_frames * int(np.asarray(first_actions[0]).nbytes)
+                        total_bytes += ram_stored_frames * int(np.asarray(first_actions[0]).nbytes)
                 else:
                     with np.load(self.data_files[0], mmap_mode="r") as probe_npz:
                         probe_actions = probe_npz["actions"]
-                        total_bytes += self.total_frames * int(np.asarray(probe_actions[0]).nbytes)
+                        total_bytes += ram_stored_frames * int(np.asarray(probe_actions[0]).nbytes)
 
             if self.include_audio:
                 if self.audio_by_file is not None:
                     first_audio = next((arr for arr in self.audio_by_file if arr is not None), None)
                     if first_audio is not None:
-                        total_bytes += self.total_frames * int(np.asarray(first_audio[0]).nbytes)
+                        total_bytes += ram_stored_frames * int(np.asarray(first_audio[0]).nbytes)
                 else:
                     with np.load(self.data_files[0], mmap_mode="r") as probe_npz:
                         probe_audio = probe_npz["audio"]
                         bytes_per_audio_frame = int(math.prod(probe_audio.shape[1:]) * probe_audio.dtype.itemsize)
-                        total_bytes += self.total_frames * bytes_per_audio_frame
+                        total_bytes += ram_stored_frames * bytes_per_audio_frame
 
                 if self.audio_lengths_by_file is not None:
                     first_lengths = next((arr for arr in self.audio_lengths_by_file if arr is not None), None)
                     if first_lengths is not None:
-                        total_bytes += self.total_frames * int(np.asarray(first_lengths[0]).nbytes)
+                        total_bytes += ram_stored_frames * int(np.asarray(first_lengths[0]).nbytes)
                 else:
                     with np.load(self.data_files[0], mmap_mode="r") as probe_npz:
                         if "audio_lengths" in probe_npz.files:
                             probe_lengths = probe_npz["audio_lengths"]
-                            total_bytes += self.total_frames * int(np.asarray(probe_lengths[0]).nbytes)
+                            total_bytes += ram_stored_frames * int(np.asarray(probe_lengths[0]).nbytes)
 
             if self.include_ram:
                 if self.ram_by_file is not None:
                     first_ram = next((arr for arr in self.ram_by_file if arr is not None), None)
                     if first_ram is not None:
                         self.ram_n_bytes = first_ram.shape[1]
-                        total_bytes += self.total_frames * int(np.asarray(first_ram[0]).nbytes)
+                        total_bytes += ram_stored_frames * int(np.asarray(first_ram[0]).nbytes)
                 else:
                     with np.load(self.data_files[0], mmap_mode="r") as probe_npz:
                         if "ram" in probe_npz.files:
                             probe_ram = probe_npz["ram"]
                             self.ram_n_bytes = probe_ram.shape[1]
-                            total_bytes += self.total_frames * int(math.prod(probe_ram.shape[1:]) * probe_ram.dtype.itemsize)
+                            total_bytes += ram_stored_frames * int(math.prod(probe_ram.shape[1:]) * probe_ram.dtype.itemsize)
 
-            if available > 0 and total_bytes < available - headroom:
+            if per_rank_ram_budget > 0 and total_bytes < per_rank_ram_budget:
                 if load_during_index and (
                     (not self.include_frames or self.frames_by_file is not None)
                     and (not self.include_actions or self.actions_by_file is not None)
@@ -661,7 +831,7 @@ class NormalizedSequenceDataset(Dataset):
 
                 _log(
                     f"Loading dataset into RAM ({total_bytes / 2**30:.1f} GB, "
-                    f"{available / 2**30:.1f} GB available)..."
+                    f"{per_rank_ram_budget / 2**30:.1f} GB per-rank budget)..."
                 )
 
                 if self.include_frames:
@@ -674,18 +844,42 @@ class NormalizedSequenceDataset(Dataset):
                 if self.include_ram:
                     self.ram_by_file = [None] * self.num_files
 
+                ram_step = self._ram_frame_step
+
                 def _load_file(file_idx: int):
                     with np.load(self.data_files[file_idx]) as npz:
-                        frames = np.asarray(npz["frames"], dtype=np.uint8) if self.include_frames else None
-                        actions = np.asarray(npz["actions"]) if self.include_actions else None
-                        audio = np.asarray(npz["audio"]) if self.include_audio else None
-                        ram = np.asarray(npz["ram"]) if self.include_ram and "ram" in npz.files else None
+                        if self.include_frames:
+                            raw_frames = np.asarray(npz["frames"], dtype=np.uint8)
+                            frames = np.ascontiguousarray(raw_frames[::ram_step]) if ram_step > 1 else raw_frames
+                            del raw_frames
+                        else:
+                            frames = None
+                        if self.include_actions:
+                            raw_act = np.asarray(npz["actions"])
+                            actions = np.ascontiguousarray(raw_act[::ram_step]) if ram_step > 1 else raw_act
+                            del raw_act
+                        else:
+                            actions = None
+                        if self.include_audio:
+                            raw_aud = np.asarray(npz["audio"])
+                            audio = np.ascontiguousarray(raw_aud[::ram_step]) if ram_step > 1 else raw_aud
+                            del raw_aud
+                        else:
+                            audio = None
+                        if self.include_ram and "ram" in npz.files:
+                            raw_ram = np.asarray(npz["ram"])
+                            ram = np.ascontiguousarray(raw_ram[::ram_step]) if ram_step > 1 else raw_ram
+                            del raw_ram
+                        else:
+                            ram = None
                         lengths = None
                         sample_rate = None
                         video_fps = None
                         if self.include_audio:
                             if "audio_lengths" in npz.files:
-                                lengths = np.asarray(npz["audio_lengths"], dtype=np.int32)
+                                raw_len = np.asarray(npz["audio_lengths"], dtype=np.int32)
+                                lengths = np.ascontiguousarray(raw_len[::ram_step]) if ram_step > 1 else raw_len
+                                del raw_len
                             else:
                                 num_frames = audio.shape[0]
                                 lengths = np.full((num_frames,), audio.shape[1], dtype=np.int32)
@@ -771,6 +965,36 @@ class NormalizedSequenceDataset(Dataset):
                 if self.include_ram and self.ram_by_file is not None:
                     loaded_bytes += int(sum(ram.nbytes for ram in self.ram_by_file if ram is not None))
                 _log(f"Loaded {loaded_bytes / 2**30:.1f} GB into RAM")
+
+                # If bit-packed .sprite_mask.bmz sidecars exist and comfortably fit in remaining RAM,
+                # preload them in packed uint8 form (~1/8 size) for zero-IO training.
+                if self.include_sprite_masks:
+                    bmz_paths = [self._sprite_mask_bmz_path(i) for i in range(self.num_files)]
+                    if any(p.is_file() for p in bmz_paths):
+                        est_packed_bytes = ram_stored_frames * ((self.frame_height or 224) * (((self.frame_width or 224) + 7) // 8))
+                        rem_ram = max(per_rank_ram_budget - loaded_bytes, 0)
+                        if est_packed_bytes < rem_ram:
+                            def _load_bmz(fi: int) -> tuple[int, tuple[np.ndarray, int] | None]:
+                                bp = bmz_paths[fi]
+                                if not bp.is_file():
+                                    return fi, None
+                                with zipfile.ZipFile(bp, "r") as bzf:
+                                    with bzf.open("packed.npy", "r") as s:
+                                        packed_arr = np.asarray(np_format.read_array(s, allow_pickle=False), dtype=np.uint8)
+                                        if ram_step > 1:
+                                            packed_arr = np.ascontiguousarray(packed_arr[::ram_step])
+                                    with bzf.open("width.npy", "r") as s:
+                                        w = int(np.asarray(np_format.read_array(s, allow_pickle=False)).item())
+                                return fi, (packed_arr, w)
+
+                            self._packed_sprite_masks_by_file = [None] * self.num_files
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=index_workers) as pool:
+                                for fi, item in pool.map(_load_bmz, range(self.num_files)):
+                                    self._packed_sprite_masks_by_file[fi] = item
+                            bmz_bytes = sum(
+                                item[0].nbytes for item in self._packed_sprite_masks_by_file if item is not None
+                            )
+                            _log(f"Loaded bit-packed sprite masks into RAM ({bmz_bytes / 2**30:.1f} GB)")
             else:
                 if load_during_index:
                     self.frames_by_file = None
@@ -780,27 +1004,132 @@ class NormalizedSequenceDataset(Dataset):
                     self.ram_by_file = None
                 _log(
                     f"Dataset too large for RAM ({total_bytes / 2**30:.1f} GB, "
-                    f"{available / 2**30:.1f} GB available). Using mmap."
+                    f"{available / 2**30:.1f} GB available). Using low-RAM streaming / sidecar mmap."
                 )
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return self._num_samples
+
+    def _resolve_sample(self, idx: int) -> tuple[int, int]:
+        if idx < 0:
+            idx += self._num_samples
+        if idx < 0 or idx >= self._num_samples:
+            raise IndexError(f"Sample index {idx} out of range for dataset of length {self._num_samples}")
+        if self._subset_samples is not None:
+            row = self._subset_samples[idx]
+            return int(row[0]), int(row[1])
+        file_idx = int(np.searchsorted(self._sample_offsets, idx, side="right")) - 1
+        start_idx = int(idx - self._sample_offsets[file_idx]) * self.stride
+        return file_idx, start_idx
 
     def __del__(self) -> None:
-        for npz in getattr(self, "_npz_cache", {}).values():
+        for zf in getattr(self, "_zip_cache", {}).values():
             try:
-                npz.close()
+                zf.close()
+            except Exception:
+                pass
+        for bzf, _ in getattr(self, "_bmz_cache", {}).values():
+            try:
+                bzf.close()
             except Exception:
                 pass
 
-    def _get_npz(self, file_idx: int) -> np.lib.npyio.NpzFile:
-        if file_idx not in self._npz_cache:
-            self._npz_cache[file_idx] = np.load(self.data_files[file_idx], mmap_mode="r")
-        return self._npz_cache[file_idx]
+    def _get_zip(self, file_idx: int) -> zipfile.ZipFile:
+        zf = self._zip_cache.get(file_idx)
+        if zf is not None:
+            self._zip_cache.move_to_end(file_idx)
+            return zf
+        zf = zipfile.ZipFile(self.data_files[file_idx], "r")
+        self._zip_cache[file_idx] = zf
+        while len(self._zip_cache) > self._zip_cache_max:
+            _, evicted = self._zip_cache.popitem(last=False)
+            try:
+                evicted.close()
+            except Exception:
+                pass
+        return zf
+
+    def _frames_sidecar_path(self, file_idx: int) -> Path:
+        path = self.data_files[file_idx]
+        return path.parent / f"{path.stem}.frames.npy"
+
+    def _get_frames_sidecar(self, file_idx: int) -> np.ndarray | None:
+        if file_idx in self._frames_sidecar_cache:
+            return self._frames_sidecar_cache[file_idx]
+        sidecar_path = self._frames_sidecar_path(file_idx)
+        arr = np.load(sidecar_path, mmap_mode="r") if sidecar_path.is_file() else None
+        self._frames_sidecar_cache[file_idx] = arr
+        return arr
+
+    def _sprite_mask_bmz_path(self, file_idx: int) -> Path:
+        path = self.data_files[file_idx]
+        return path.parent / f"{path.stem}.sprite_mask.bmz"
+
+    def _get_sprite_mask_bmz(self, file_idx: int) -> tuple[zipfile.ZipFile, int] | None:
+        cached = self._bmz_cache.get(file_idx)
+        if cached is not None:
+            self._bmz_cache.move_to_end(file_idx)
+            return cached
+        bmz_path = self._sprite_mask_bmz_path(file_idx)
+        if not bmz_path.is_file():
+            return None
+        bzf = zipfile.ZipFile(bmz_path, "r")
+        with bzf.open("width.npy", "r") as s:
+            width = int(np.asarray(np_format.read_array(s, allow_pickle=False)).item())
+        self._bmz_cache[file_idx] = (bzf, width)
+        while len(self._bmz_cache) > self._bmz_cache_max:
+            _, (evicted, _) = self._bmz_cache.popitem(last=False)
+            try:
+                evicted.close()
+            except Exception:
+                pass
+        return bzf, width
 
     def _sprite_mask_sidecar_path(self, file_idx: int) -> Path:
         path = self.data_files[file_idx]
         return path.parent / f"{path.stem}.sprite_mask.npy"
+
+    def _ram_slice_bounds(self, start_idx: int, end_idx: int) -> tuple[int, int]:
+        if self._ram_frame_step > 1:
+            rs = start_idx // self._ram_frame_step
+            return rs, rs + 1
+        return start_idx, end_idx
+
+    def _read_sprite_mask_slice(self, file_idx: int, start_idx: int, end_idx: int) -> np.ndarray | None:
+        if self._packed_sprite_masks_by_file is not None:
+            item = self._packed_sprite_masks_by_file[file_idx]
+            if item is not None:
+                packed_arr, width = item
+                rs, re = self._ram_slice_bounds(start_idx, end_idx)
+                if re > int(packed_arr.shape[0]):
+                    raise ValueError(
+                        f"{self._sprite_mask_bmz_path(file_idx).name} has {packed_arr.shape[0]} frames, "
+                        f"but sample needs frames [{rs}, {re})"
+                    )
+                return _unpack_sprite_mask_slice(packed_arr[rs:re], width)
+
+        bmz_entry = self._get_sprite_mask_bmz(file_idx)
+        if bmz_entry is not None:
+            bzf, width = bmz_entry
+            packed_slice = _read_npz_array_slice(bzf, "packed", start_idx, end_idx)
+            if packed_slice.shape[0] != (end_idx - start_idx):
+                raise ValueError(
+                    f"{self._sprite_mask_bmz_path(file_idx).name} did not have enough frames "
+                    f"for [{start_idx}, {end_idx})"
+                )
+            return _unpack_sprite_mask_slice(packed_slice, width)
+
+        mask_array = self._get_sprite_mask_array(file_idx)
+        if mask_array is None:
+            return None
+        if mask_array.ndim != 3:
+            raise ValueError(f"Expected sprite mask shape (T, H, W), got {mask_array.shape}")
+        if end_idx > int(mask_array.shape[0]):
+            raise ValueError(
+                f"{self._sprite_mask_sidecar_path(file_idx).name} has {mask_array.shape[0]} frames, "
+                f"but sample needs frames [{start_idx}, {end_idx})"
+            )
+        return mask_array[start_idx:end_idx]
 
     def _get_sprite_mask_array(self, file_idx: int) -> np.ndarray | None:
         if file_idx in self._sprite_mask_cache:
@@ -810,8 +1139,12 @@ class NormalizedSequenceDataset(Dataset):
         if sidecar_path.is_file():
             mask = np.load(sidecar_path, mmap_mode="r")
         else:
-            npz = self._get_npz(file_idx)
-            mask = npz["sprite_mask"] if "sprite_mask" in npz.files else None
+            zf = self._get_zip(file_idx)
+            if "sprite_mask.npy" in zf.namelist():
+                with zf.open("sprite_mask.npy", "r") as stream:
+                    mask = np_format.read_array(stream, allow_pickle=False)
+            else:
+                mask = None
         self._sprite_mask_cache[file_idx] = mask
         return mask
 
@@ -831,10 +1164,11 @@ class NormalizedSequenceDataset(Dataset):
         return np.ascontiguousarray(np.stack(resized, axis=0))
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        file_idx, start_idx = self.samples[idx]
+        file_idx, start_idx = self._resolve_sample(int(idx))
         end_idx = start_idx + self.clip_frames
+        ram_start, ram_end = self._ram_slice_bounds(start_idx, end_idx)
 
-        npz = None
+        zf: zipfile.ZipFile | None = None
         sample: dict[str, Any] = {
             "file_idx": file_idx,
             "start_idx": start_idx,
@@ -842,10 +1176,14 @@ class NormalizedSequenceDataset(Dataset):
 
         if self.include_frames:
             if self.frames_by_file is not None:
-                frames = self.frames_by_file[file_idx][start_idx:end_idx]
+                frames = self.frames_by_file[file_idx][ram_start:ram_end]
             else:
-                npz = self._get_npz(file_idx)
-                frames = np.asarray(npz["frames"][start_idx:end_idx])
+                sidecar = self._get_frames_sidecar(file_idx)
+                if sidecar is not None:
+                    frames = sidecar[start_idx:end_idx]
+                else:
+                    zf = self._get_zip(file_idx)
+                    frames = _read_npz_array_slice(zf, "frames", start_idx, end_idx)
             frames = np.asarray(frames, dtype=np.uint8)
             if self.frame_height is not None and self.frame_width is not None:
                 frames = resize_palette_frames(
@@ -858,37 +1196,38 @@ class NormalizedSequenceDataset(Dataset):
 
         if self.include_actions:
             if self.actions_by_file is not None:
-                actions = self.actions_by_file[file_idx][start_idx:end_idx]
+                actions = self.actions_by_file[file_idx][ram_start:ram_end]
             else:
-                if npz is None:
-                    npz = self._get_npz(file_idx)
-                actions = np.asarray(npz["actions"][start_idx:end_idx])
+                if zf is None:
+                    zf = self._get_zip(file_idx)
+                actions = _read_npz_array_slice(zf, "actions", start_idx, end_idx)
             sample["actions"] = torch.from_numpy(np.asarray(actions).copy())
 
         if self.include_audio:
             if self.audio_by_file is not None and self.audio_lengths_by_file is not None:
-                audio = self.audio_by_file[file_idx][start_idx:end_idx]
-                lengths = self.audio_lengths_by_file[file_idx][start_idx:end_idx]
+                audio = self.audio_by_file[file_idx][ram_start:ram_end]
+                lengths = self.audio_lengths_by_file[file_idx][ram_start:ram_end]
                 sample_rate = self.audio_sample_rate_by_file[file_idx]
                 video_fps = self.video_fps_by_file[file_idx]
             else:
-                if npz is None:
-                    npz = self._get_npz(file_idx)
-                audio = np.asarray(npz["audio"][start_idx:end_idx])
-                if "audio_lengths" in npz.files:
-                    lengths = np.asarray(npz["audio_lengths"][start_idx:end_idx], dtype=np.int32)
+                if zf is None:
+                    zf = self._get_zip(file_idx)
+                names = set(zf.namelist())
+                audio = _read_npz_array_slice(zf, "audio", start_idx, end_idx)
+                if "audio_lengths.npy" in names:
+                    lengths = _read_npz_array_slice(zf, "audio_lengths", start_idx, end_idx).astype(np.int32, copy=False)
                 else:
                     lengths = np.full((self.clip_frames,), audio.shape[1], dtype=np.int32)
-                sample_rate = int(
-                    np.asarray(npz["audio_sample_rate"]).item()
-                    if "audio_sample_rate" in npz.files
-                    else self.audio_sample_rate
-                )
-                video_fps = (
-                    float(np.asarray(npz["video_fps"]).item())
-                    if "video_fps" in npz.files
-                    else None
-                )
+                if "audio_sample_rate.npy" in names:
+                    with zf.open("audio_sample_rate.npy", "r") as stream:
+                        sample_rate = int(np.asarray(np_format.read_array(stream, allow_pickle=False)).item())
+                else:
+                    sample_rate = self.audio_sample_rate
+                if "video_fps.npy" in names:
+                    with zf.open("video_fps.npy", "r") as stream:
+                        video_fps = float(np.asarray(np_format.read_array(stream, allow_pickle=False)).item())
+                else:
+                    video_fps = None
 
             sample["audio"] = torch.from_numpy(np.asarray(audio).copy())
             sample["audio_lengths"] = torch.from_numpy(np.asarray(lengths, dtype=np.int32).copy())
@@ -898,11 +1237,11 @@ class NormalizedSequenceDataset(Dataset):
 
         if self.include_ram:
             if self.ram_by_file is not None:
-                ram = self.ram_by_file[file_idx][start_idx:end_idx]
+                ram = self.ram_by_file[file_idx][ram_start:ram_end]
             else:
-                if npz is None:
-                    npz = self._get_npz(file_idx)
-                ram = np.asarray(npz["ram"][start_idx:end_idx])
+                if zf is None:
+                    zf = self._get_zip(file_idx)
+                ram = _read_npz_array_slice(zf, "ram", start_idx, end_idx)
             sample["ram"] = torch.from_numpy(np.asarray(ram).copy())
 
         if self.include_sprite_masks:
@@ -913,18 +1252,11 @@ class NormalizedSequenceDataset(Dataset):
             else:
                 raise RuntimeError("include_sprite_masks requires frame shape metadata")
 
-            mask_array = self._get_sprite_mask_array(file_idx)
-            if mask_array is None:
+            raw_mask_slice = self._read_sprite_mask_slice(file_idx, start_idx, end_idx)
+            if raw_mask_slice is None:
                 sprite_mask = np.zeros((self.clip_frames, *target_shape), dtype=bool)
             else:
-                if mask_array.ndim != 3:
-                    raise ValueError(f"Expected sprite mask shape (T, H, W), got {mask_array.shape}")
-                if end_idx > int(mask_array.shape[0]):
-                    raise ValueError(
-                        f"{self._sprite_mask_sidecar_path(file_idx).name} has {mask_array.shape[0]} frames, "
-                        f"but sample needs frames [{start_idx}, {end_idx})"
-                    )
-                sprite_mask = self._align_sprite_masks(mask_array[start_idx:end_idx], target_shape)
+                sprite_mask = self._align_sprite_masks(raw_mask_slice, target_shape)
             sample["sprite_mask"] = torch.from_numpy(np.asarray(sprite_mask, dtype=np.bool_).copy())
 
         return sample

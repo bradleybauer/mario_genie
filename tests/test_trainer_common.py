@@ -13,7 +13,9 @@ if project_root_str not in sys.path:
     sys.path.insert(0, project_root_str)
 
 from src.training.trainer_common import (
+    ResidualErrorBuffer,
     build_constant_scheduler,
+    build_optimizer,
     build_scheduler_from_metadata,
     build_warmup_cosine_scheduler,
     configure_resume_scheduler,
@@ -291,3 +293,31 @@ def test_configure_resume_scheduler_tail_mode_starts_from_resumed_lr() -> None:
     optimizer.step()
     setup.scheduler.step()
     assert optimizer.param_groups[0]["lr"] <= resumed_lr
+
+
+def test_residual_error_buffer_ring_wraps_and_sanitizes_nonfinite() -> None:
+    buf = ResidualErrorBuffer(capacity=4, clip_abs=2.0)
+    batch_a = torch.tensor([[[[[float("nan")]]]], [[[[5.0]]]], [[[[-5.0]]]]])
+    buf.add_batch(batch_a)
+    assert len(buf) == 3
+
+    batch_b = torch.ones((3, 1, 1, 1, 1))
+    buf.add_batch(batch_b)
+    assert len(buf) == 4  # ring wrapped cleanly
+
+    sampled = buf.sample(5, device=torch.device("cpu"), dtype=torch.float32, latents=3)
+    assert sampled is not None
+    assert sampled.shape == (5, 1, 3, 1, 1)
+    assert torch.isfinite(sampled).all()
+    assert sampled.abs().max().item() <= 2.0
+
+
+def test_build_optimizer_uses_fused_adamw_on_cuda() -> None:
+    cpu_param = torch.nn.Parameter(torch.randn(4, 4))
+    cpu_opt = build_optimizer([cpu_param], optimizer_name="adamw", lr=1e-4)
+    assert not cpu_opt.defaults.get("fused", False)
+
+    if torch.cuda.is_available():
+        gpu_param = torch.nn.Parameter(torch.randn(4, 4, device="cuda"))
+        gpu_opt = build_optimizer([gpu_param], optimizer_name="adamw", lr=1e-4)
+        assert gpu_opt.defaults.get("fused", False) is True

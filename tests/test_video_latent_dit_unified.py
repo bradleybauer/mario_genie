@@ -78,3 +78,26 @@ def test_unified_rejects_missing_history_or_future_latent() -> None:
 
     with pytest.raises(ValueError, match="at least one history latent and one future latent"):
         model(latents, actions, torch.tensor([0.5]))
+
+
+def test_unified_dit_gradient_checkpointing_matches_gradients() -> None:
+    torch.manual_seed(19)
+    model_ref = _make_model()
+    model_ckpt = _make_model()
+    model_ckpt.load_state_dict(model_ref.state_dict())
+    model_ckpt.set_gradient_checkpointing(True)
+
+    latents = torch.randn(2, 8, 5, 2, 2)
+    actions = torch.randint(0, 16, (2, 5, 2), dtype=torch.long)
+    timesteps = torch.rand(2)
+
+    out_ref = model_ref(latents, actions, timesteps)
+    out_ref.pow(2).mean().backward()
+
+    out_ckpt = model_ckpt(latents, actions, timesteps)
+    out_ckpt.pow(2).mean().backward()
+
+    assert torch.allclose(out_ref, out_ckpt, atol=1e-5)
+    for (name, p_ref), (_, p_ckpt) in zip(model_ref.named_parameters(), model_ckpt.named_parameters()):
+        assert p_ckpt.grad is not None, f"Missing grad for {name}"
+        assert torch.allclose(p_ref.grad, p_ckpt.grad, atol=1e-5), f"Grad mismatch for {name}"

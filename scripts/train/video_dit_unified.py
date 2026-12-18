@@ -58,6 +58,7 @@ from src.models.video_dit_unified import VideoLatentDiTUnified
 from src.path_utils import resolve_workspace_path
 from src.system_info import collect_system_info, print_system_info
 from src.training.trainer_common import (
+    ResidualErrorBuffer,
     add_optimizer_args,
     build_optimizer,
     build_trainer_config,
@@ -68,6 +69,12 @@ from src.training.trainer_common import (
     make_output_dir,
     preview_path,
     should_log_step,
+)
+from src.training.posterior_noise import (
+    LatentSequenceDatasetWithPosteriorLogvars,
+    perturb_history_with_posterior_noise,
+    posterior_logvars_available,
+    posterior_noise_enabled,
 )
 from src.training.training_utils import (
     ThroughputTracker,
@@ -135,37 +142,50 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--disable-latent-normalization", action="store_true")
 
     parser.add_argument("--context-latents", type=int, default=255)
+    parser.add_argument(
+        "--train-rollout-latents",
+        type=int,
+        default=4,
+        help="Self-conditioned future latents to train per sample.",
+    )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=min(os.cpu_count() or 1, 16))
 
     parser.add_argument("--max-steps", type=int, required=True)
     parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--weight-decay", type=float, default=0.001)
     add_optimizer_args(parser)
     parser.add_argument("--warmup-steps", type=int, default=1000)
 
-    parser.add_argument("--eval-samples", type=int, default=1)
-    parser.add_argument("--eval-batch-size", type=int, default=1)
+    parser.add_argument("--eval-samples", type=int, default=64)
+    parser.add_argument("--eval-batch-size", type=int, default=64)
+    parser.add_argument("--eval-rollout-latents", type=int, default=8,
+                        help="Autoregressive rollout horizon measured during eval (0 disables).")
+    parser.add_argument("--eval-rollout-samples", type=int, default=8,
+                        help="Maximum eval samples used for autoregressive rollout metrics.")
+    parser.add_argument("--eval-rollout-ode-steps", type=int, default=4,
+                        help="Flow ODE steps per latent for eval rollout metrics.")
+    parser.add_argument(
+        "--eval-rollout-ode-sampler",
+        type=str,
+        choices=FLOW_SAMPLERS,
+        default="euler",
+        help="Flow ODE sampler used for eval rollout metrics.",
+    )
     parser.add_argument("--log-interval", type=int, default=20)
     parser.add_argument("--eval-interval", type=int, default=2000)
     parser.add_argument("--checkpoint-interval", type=int, default=1000)
 
-    parser.add_argument("--d-model", type=int, default=256)
+    parser.add_argument("--d-model", type=int, default=384)
     parser.add_argument("--action-dim", type=int, default=32)
-    parser.add_argument("--num-layers", type=int, default=6)
-    parser.add_argument("--num-heads", type=int, default=4)
+    parser.add_argument("--num-layers", type=int, default=8)
+    parser.add_argument("--num-heads", type=int, default=16)
     parser.add_argument("--mlp-ratio", type=float, default=4.0)
     parser.add_argument("--dropout", type=float, default=0.0)
 
-    parser.add_argument("--flow-loss", type=str, choices=["mse", "huber"], default="huber")
+    parser.add_argument("--flow-loss", type=str, choices=["mse", "huber"], default="mse")
     parser.add_argument("--huber-delta", type=float, default=0.03)
     parser.add_argument("--grad-clip", type=float, default=10.0)
-    parser.add_argument(
-        "--action-cfg-drop-prob",
-        type=float,
-        default=0.1,
-        help="Per-sample probability of dropping action conditioning during training.",
-    )
 
     parser.add_argument("--timestep-sampler", type=str, choices=["uniform", "logit_normal"],
                         default="logit_normal")
@@ -174,24 +194,40 @@ def parse_args() -> argparse.Namespace:
         "--error-buffer-size", type=int, default=1024,
         help="Residual clips retained for history perturbation.",
     )
-    parser.add_argument("--error-inject-prob", type=float, default=0.2)
+    parser.add_argument("--error-inject-prob", type=float, default=0.1)
     parser.add_argument("--error-inject-scale", type=float, default=0.05)
     parser.add_argument("--error-inject-start-step", type=int, default=2000)
     parser.add_argument("--error-buffer-clip", type=float, default=3.0)
+
+    parser.add_argument(
+        "--posterior-history-noise-prob",
+        type=float,
+        default=0.25,
+        help=(
+            "Per-sample probability of perturbing context latents using VAE posterior std, "
+            "while keeping clean posterior means as future targets."
+        ),
+    )
+    parser.add_argument(
+        "--posterior-history-noise-scale",
+        type=float,
+        default=0.25,
+        help="Scale applied to VAE posterior std before context-latent perturbation.",
+    )
+    parser.add_argument(
+        "--posterior-logvar-key",
+        type=str,
+        default=None,
+        help="NPZ array key containing posterior log-variance (default: latent_config.json or logvars).",
+    )
 
     parser.add_argument("--preview-ode-steps", type=int, default=64)
     parser.add_argument(
         "--preview-ode-sampler",
         type=str,
         choices=FLOW_SAMPLERS,
-        default="heun",
+        default="euler",
         help="Flow ODE sampler used for autoregressive rollout previews.",
-    )
-    parser.add_argument(
-        "--preview-action-cfg-scale",
-        type=float,
-        default=2.0,
-        help="Action CFG scale used for autoregressive rollout previews.",
     )
     parser.add_argument("--preview-interval", type=int, default=None,
                         help="Steps between rollout previews (default: eval-interval).")
@@ -202,6 +238,11 @@ def parse_args() -> argparse.Namespace:
                         choices=["no", "fp16", "bf16"],
                         help="Mixed precision mode passed to Accelerator.")
     parser.add_argument("--compile", action="store_true")
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Recompute transformer block activations during backward to reduce VRAM.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume-from", type=str, default=None)
 
@@ -209,12 +250,24 @@ def parse_args() -> argparse.Namespace:
 
     if args.context_latents < 1:
         parser.error("--context-latents must be >= 1")
-    if not (0.0 <= args.action_cfg_drop_prob <= 1.0):
-        parser.error("--action-cfg-drop-prob must be in [0, 1]")
-    if args.preview_action_cfg_scale < 0.0:
-        parser.error("--preview-action-cfg-scale must be >= 0")
+    if args.train_rollout_latents < 1:
+        parser.error("--train-rollout-latents must be >= 1")
+    if args.eval_rollout_latents < 0:
+        parser.error("--eval-rollout-latents must be >= 0")
+    if args.eval_rollout_samples < 0:
+        parser.error("--eval-rollout-samples must be >= 0")
+    if args.eval_rollout_ode_steps < 1:
+        parser.error("--eval-rollout-ode-steps must be >= 1")
     if args.num_layers <= 0:
         parser.error("--num-layers must be > 0")
+    if not (0.0 <= args.error_inject_prob <= 1.0):
+        parser.error("--error-inject-prob must be in [0, 1]")
+    if args.error_inject_scale < 0.0:
+        parser.error("--error-inject-scale must be >= 0")
+    if not (0.0 <= args.posterior_history_noise_prob <= 1.0):
+        parser.error("--posterior-history-noise-prob must be in [0, 1]")
+    if args.posterior_history_noise_scale < 0.0:
+        parser.error("--posterior-history-noise-scale must be >= 0")
 
     return args
 
@@ -285,51 +338,6 @@ def build_unified_dit(*, model_config: dict) -> torch.nn.Module:
 
 
 # ---------------------------------------------------------------------------
-# Residual error buffer
-# ---------------------------------------------------------------------------
-
-class ResidualErrorBuffer:
-    def __init__(self, capacity: int, *, clip_abs: float = 0.0) -> None:
-        self.capacity = int(capacity)
-        self.clip_abs = max(float(clip_abs), 0.0)
-        self._bank: deque[torch.Tensor] = deque(maxlen=max(self.capacity, 1))
-
-    def enabled(self) -> bool:
-        return self.capacity > 0
-
-    def __len__(self) -> int:
-        return len(self._bank)
-
-    def clear(self) -> None:
-        self._bank.clear()
-
-    def add_batch(self, residual: torch.Tensor) -> None:
-        if not self.enabled():
-            return
-        residual = residual.detach()
-        if self.clip_abs > 0:
-            residual = residual.clamp(-self.clip_abs, self.clip_abs)
-        finite = torch.isfinite(residual.flatten(start_dim=1)).all(dim=1)
-        for sample in residual[finite]:
-            self._bank.append(sample.unsqueeze(0))
-
-    def sample(
-        self, batch_size: int, *, device: torch.device, dtype: torch.dtype, latents: int
-    ) -> torch.Tensor | None:
-        if len(self._bank) == 0:
-            return None
-        indices = [random.randrange(len(self._bank)) for _ in range(batch_size)]
-        samples = [self._bank[i] for i in indices]
-        out = torch.cat(samples, dim=0).to(device=device, dtype=dtype)
-        B, C, T, H, W = out.shape
-        if T < latents:
-            out = out.repeat(1, 1, math.ceil(latents / T), 1, 1)[:, :, :latents]
-        elif T > latents:
-            out = out[:, :, :latents]
-        return out
-
-
-# ---------------------------------------------------------------------------
 # Checkpoint save / load
 # ---------------------------------------------------------------------------
 
@@ -368,7 +376,6 @@ def denoise_future_segment_unified(
     actions: torch.Tensor,
     ode_steps: int,
     ode_sampler: str = "heun",
-    action_cfg_scale: float = 1.0,
     autocast_ctx=nullcontext,
 ) -> torch.Tensor:
     """Denoise one future latent via explicit flow ODE integration.
@@ -385,13 +392,7 @@ def denoise_future_segment_unified(
     def velocity_fn(current_future: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         model_input = torch.cat((history_latents, current_future), dim=2)
         with autocast_ctx():
-            velocity_cond = model(model_input, actions, t, action_cond_scale=1.0)
-            if math.isclose(float(action_cfg_scale), 1.0):
-                return velocity_cond
-            velocity_uncond = model(model_input, actions, t, action_cond_scale=0.0)
-            return velocity_uncond + float(action_cfg_scale) * (
-                velocity_cond - velocity_uncond
-            )
+            return model(model_input, actions, t)
 
     return integrate_flow_ode(
         future,
@@ -408,16 +409,14 @@ def denoise_future_segment(
     actions: torch.Tensor,
     ode_steps: int,
     ode_sampler: str = "heun",
-    action_cfg_scale: float = 1.0,
     accelerator: Accelerator,
 ) -> torch.Tensor:
     return denoise_future_segment_unified(
-        accelerator.unwrap_model(model),
+        unwrap_model(model),
         history_latents=history_latents,
         actions=actions,
         ode_steps=ode_steps,
         ode_sampler=ode_sampler,
-        action_cfg_scale=action_cfg_scale,
         autocast_ctx=accelerator.autocast,
     )
 
@@ -432,7 +431,6 @@ def autoregressive_rollout(
     total_latents: int,
     ode_steps: int,
     ode_sampler: str = "heun",
-    action_cfg_scale: float = 1.0,
     accelerator: Accelerator,
 ) -> torch.Tensor:
     """Autoregressively roll out latent timesteps."""
@@ -450,7 +448,6 @@ def autoregressive_rollout(
             actions=step_actions,
             ode_steps=ode_steps,
             ode_sampler=ode_sampler,
-            action_cfg_scale=action_cfg_scale,
             accelerator=accelerator,
         )
         generated = torch.cat([generated, pred], dim=2)
@@ -502,16 +499,23 @@ def evaluate(
     loader: DataLoader,
     device: torch.device,
     context_latents: int,
+    eval_rollout_latents: int,
+    eval_rollout_samples: int,
+    eval_rollout_ode_steps: int,
+    eval_rollout_ode_sampler: str,
     accelerator: Accelerator,
     loss_type: str,
     huber_delta: float,
     latent_normalization: LatentNormalization | None,
     t_sampler: UniformTimestepSampler | LogitNormalTimestepSampler,
 ) -> dict[str, float]:
-    raw_model = accelerator.unwrap_model(model)
+    raw_model = unwrap_model(model)
     raw_model.eval()
     flow_losses: list[float] = []
     x0_mses: list[float] = []
+    rollout_seen = 0
+    rollout_mse_sum: torch.Tensor | None = None
+    rollout_mae_sum: torch.Tensor | None = None
     with torch.no_grad():
         for batch in loader:
             latents, actions = prepare_batch(
@@ -520,26 +524,70 @@ def evaluate(
                 latent_normalization=latent_normalization,
             )
             history = latents[:, :, :context_latents]
-            future = latents[:, :, context_latents:]
+            future = latents[:, :, context_latents:context_latents + 1]
             if future.shape[2] != 1:
                 raise ValueError(
                     f"Unified evaluation expects one future latent, got {future.shape[2]}"
                 )
+            step_actions = actions[:, :context_latents + 1]
             noisy_future, v_target, t, eps = sample_flow_target(future, t_sampler)
             model_input = torch.cat((history, noisy_future), dim=2)
 
             with accelerator.autocast():
-                v_pred = raw_model(model_input, actions, t)
+                v_pred = raw_model(model_input, step_actions, t)
 
             flow_losses.append(
                 compute_flow_loss(v_pred, v_target, loss_type=loss_type, huber_delta=huber_delta).item()
             )
             x0_mses.append(F.mse_loss(eps - v_pred, future).item())
 
+            rollout_count = min(
+                int(eval_rollout_latents),
+                max(int(latents.shape[2]) - context_latents, 0),
+            )
+            if eval_rollout_samples > 0 and rollout_count > 0 and rollout_seen < eval_rollout_samples:
+                take = min(int(latents.shape[0]), eval_rollout_samples - rollout_seen)
+                rollout_seed = history[:take]
+                rollout_actions = actions[:take, :context_latents + rollout_count]
+                rollout_target = latents[:take, :, context_latents:context_latents + rollout_count]
+                rollout_latents = autoregressive_rollout(
+                    raw_model,
+                    seed_latents=rollout_seed,
+                    all_actions=rollout_actions,
+                    context_latents=context_latents,
+                    total_latents=context_latents + rollout_count,
+                    ode_steps=eval_rollout_ode_steps,
+                    ode_sampler=eval_rollout_ode_sampler,
+                    accelerator=accelerator,
+                )[:, :, context_latents:]
+                rollout_error = rollout_latents.float() - rollout_target.float()
+                per_t_mse = rollout_error.square().mean(dim=(0, 1, 3, 4)).cpu()
+                per_t_mae = rollout_error.abs().mean(dim=(0, 1, 3, 4)).cpu()
+                if rollout_mse_sum is None:
+                    rollout_mse_sum = torch.zeros(rollout_count, dtype=torch.float64)
+                    rollout_mae_sum = torch.zeros(rollout_count, dtype=torch.float64)
+                assert rollout_mae_sum is not None
+                rollout_mse_sum[:rollout_count] += per_t_mse.to(torch.float64) * take
+                rollout_mae_sum[:rollout_count] += per_t_mae.to(torch.float64) * take
+                rollout_seen += take
+
     raw_model.train()
     if not flow_losses:
         return {"flow_loss": 0.0, "x0_mse": 0.0}
-    return {"flow_loss": float(np.mean(flow_losses)), "x0_mse": float(np.mean(x0_mses))}
+    metrics = {"flow_loss": float(np.mean(flow_losses)), "x0_mse": float(np.mean(x0_mses))}
+    if rollout_seen > 0 and rollout_mse_sum is not None and rollout_mae_sum is not None:
+        rollout_mse = rollout_mse_sum / float(rollout_seen)
+        rollout_mae = rollout_mae_sum / float(rollout_seen)
+        metrics["rollout_samples"] = int(rollout_seen)
+        metrics["rollout_latents"] = int(rollout_mse.numel())
+        metrics["rollout_mse"] = float(rollout_mse.mean().item())
+        metrics["rollout_mae"] = float(rollout_mae.mean().item())
+        metrics["rollout_terminal_mse"] = float(rollout_mse[-1].item())
+        for idx, value in enumerate(rollout_mse.tolist(), start=1):
+            metrics[f"rollout_mse_t{idx:03d}"] = float(value)
+        for idx, value in enumerate(rollout_mae.tolist(), start=1):
+            metrics[f"rollout_mae_t{idx:03d}"] = float(value)
+    return metrics
 
 
 # ---------------------------------------------------------------------------
@@ -549,7 +597,8 @@ def evaluate(
 def main() -> None:
     args = parse_args()
     set_seed(args.seed)
-    clip_latent_count = args.context_latents + 1
+    max_future_latents = max(args.train_rollout_latents, args.eval_rollout_latents, 1)
+    clip_latent_count = args.context_latents + max_future_latents
 
     data_dir = _resolve_data_dir(args)
     output_dir = make_output_dir(
@@ -584,16 +633,35 @@ def main() -> None:
     if latent_meta_path.is_file():
         latent_meta = _load_json(latent_meta_path)
 
+    posterior_logvar_key = (
+        args.posterior_logvar_key
+        or (str(latent_meta.get("posterior_logvar_key")) if latent_meta is not None and latent_meta.get("posterior_logvar_key") else None)
+        or "logvars"
+    )
+    use_posterior_history_noise = posterior_noise_enabled(
+        probability=args.posterior_history_noise_prob,
+        scale=args.posterior_history_noise_scale,
+    )
+    dataset_cls = LatentSequenceDatasetWithPosteriorLogvars if use_posterior_history_noise else LatentSequenceDataset
+    dataset_kwargs = {"posterior_logvar_key": posterior_logvar_key} if use_posterior_history_noise else {}
+
     with accelerator.main_process_first():
-        dataset = LatentSequenceDataset(
+        dataset = dataset_cls(
             data_dir=data_dir,
             clip_latents=clip_latent_count,
             include_actions=True,
             num_workers=args.num_workers,
             system_info=system_info,
+            **dataset_kwargs,
         )
     if len(dataset) == 0:
         raise RuntimeError("No training samples found.")
+    if use_posterior_history_noise and not posterior_logvars_available(dataset.data_files, posterior_logvar_key):
+        raise RuntimeError(
+            f"Posterior history noise is enabled, but latent files do not contain "
+            f"'{posterior_logvar_key}'. Regenerate latents with posterior logvars or set "
+            "--posterior-history-noise-scale 0."
+        )
 
     latent_frame_height = int(latent_meta.get("frame_height", 0)) if latent_meta is not None else 0
     latent_frame_width = int(latent_meta.get("frame_width", 0)) if latent_meta is not None else 0
@@ -627,6 +695,12 @@ def main() -> None:
         console.print(f"Found {len(dataset)} segments of {clip_latent_count} latents.")
         if eval_dataset:
             console.print(f"Eval split: {len(eval_dataset)} eval, {len(train_dataset)} train")
+        if use_posterior_history_noise:
+            console.print(
+                f"[posterior] Context perturbation from '{posterior_logvar_key}' "
+                f"prob={args.posterior_history_noise_prob:g} scale={args.posterior_history_noise_scale:g}",
+                markup=False,
+            )
 
     train_loader = build_replacement_train_loader(
         train_dataset,
@@ -759,6 +833,8 @@ def main() -> None:
         max_latents=clip_latent_count,
     )
     model: torch.nn.Module = build_unified_dit(model_config=model_config).to(device)
+    if args.gradient_checkpointing:
+        model.set_gradient_checkpointing(True)
     diffusers_version = str(diffusers.__version__)
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     if accelerator.is_main_process:
@@ -856,6 +932,8 @@ def main() -> None:
             "action_frame_count": int(action_frame_count),
             "clip_latents": int(clip_latent_count),
             "context_latents": int(args.context_latents),
+            "train_rollout_latents": int(args.train_rollout_latents),
+            "eval_rollout_latents": int(args.eval_rollout_latents),
             "future_latents_per_step": 1,
             "frame_height": int(latent_frame_height) if latent_frame_height > 0 else None,
             "frame_width": int(latent_frame_width) if latent_frame_width > 0 else None,
@@ -864,6 +942,8 @@ def main() -> None:
             "latent_stats_path": str(latent_stats_path) if latent_stats_path is not None else None,
             "latent_stats_version": int(latent_normalization.version) if latent_normalization is not None else None,
             "latent_normalization_scheme": latent_normalization.scheme if latent_normalization is not None else None,
+            "posterior_logvar_key": posterior_logvar_key if use_posterior_history_noise else None,
+            "posterior_history_noise_enabled": bool(use_posterior_history_noise),
         },
         model={
             "num_parameters": int(num_params),
@@ -924,10 +1004,23 @@ def main() -> None:
     with build_progress(use_live=use_live) as progress:
         log_console = progress.console
         task = progress.add_task("Training", total=max(args.max_steps - start_step, 0), status="")
+        last_loss_value = 0.0
 
         for step in range(start_step, args.max_steps):
             grad_norm = 0.0
             cgnorms: dict[str, float] = {}
+            posterior_noise_stats = {
+                "posterior_noise_frac": 0.0,
+                "posterior_noise_norm": 0.0,
+                "posterior_std_mean": 0.0,
+            }
+            log_due = should_log_step(
+                step,
+                start_step=start_step,
+                log_interval=args.log_interval,
+                max_steps=args.max_steps,
+            )
+            should_log = accelerator.is_main_process and log_due
 
             batch = next(train_iter)
             latents, actions = prepare_batch(
@@ -937,10 +1030,22 @@ def main() -> None:
             )
 
             history = latents[:, :, :args.context_latents]
-            future = latents[:, :, args.context_latents:]
-            if future.shape[2] != 1:
+            future = latents[:, :, args.context_latents:args.context_latents + args.train_rollout_latents]
+            if future.shape[2] != args.train_rollout_latents:
                 raise ValueError(
-                    f"Unified training expects one future latent, got {future.shape[2]}"
+                    f"Unified training expects {args.train_rollout_latents} future latents, got {future.shape[2]}"
+                )
+
+            if use_posterior_history_noise:
+                posterior_logvars = batch["posterior_logvars"].to(device, non_blocking=True).float()
+                history_logvars = posterior_logvars[:, :, :args.context_latents]
+                history, posterior_noise_stats = perturb_history_with_posterior_noise(
+                    history,
+                    history_logvars,
+                    latent_normalization=latent_normalization,
+                    probability=args.posterior_history_noise_prob,
+                    scale=args.posterior_history_noise_scale,
+                    compute_stats=should_log,
                 )
 
             # Optional history perturbation
@@ -959,22 +1064,41 @@ def main() -> None:
                 if perturb is not None:
                     history = history + args.error_inject_scale * perturb
 
-            noisy_future, v_target, t, eps = sample_flow_target(future, t_sampler)
-            model_input = torch.cat((history, noisy_future), dim=2)
-            action_cond_scale = None
-            if args.action_cfg_drop_prob > 0.0:
-                action_cond_scale = (
-                    torch.rand(actions.shape[0], device=device) >= args.action_cfg_drop_prob
-                ).to(dtype=model_input.dtype)
+            rollout_losses: list[torch.Tensor] = []
+            rollout_x0_mses: list[torch.Tensor] = []
+            rollout_residuals: list[torch.Tensor] = []
+            log_v_pred: torch.Tensor | None = None
+            log_v_target: torch.Tensor | None = None
+            log_t: torch.Tensor | None = None
+            step_history = history
+            for rollout_index in range(args.train_rollout_latents):
+                step_future = future[:, :, rollout_index:rollout_index + 1]
+                noisy_future, v_target, t, eps = sample_flow_target(step_future, t_sampler)
+                model_input = torch.cat((step_history, noisy_future), dim=2)
+                step_actions = actions[:, rollout_index:rollout_index + args.context_latents + 1]
 
-            with accelerator.autocast():
-                v_pred = model(
-                    model_input,
-                    actions,
-                    t,
-                    action_cond_scale=action_cond_scale,
-                )
-                loss = compute_flow_loss(v_pred, v_target, loss_type=args.flow_loss, huber_delta=args.huber_delta)
+                with accelerator.autocast():
+                    v_pred = model(
+                        model_input,
+                        step_actions,
+                        t,
+                    )
+                    step_loss = compute_flow_loss(
+                        v_pred,
+                        v_target,
+                        loss_type=args.flow_loss,
+                        huber_delta=args.huber_delta,
+                    )
+                x0_pred = eps - v_pred
+                rollout_losses.append(step_loss)
+                rollout_x0_mses.append(F.mse_loss(x0_pred.float(), step_future.float()).detach())
+                rollout_residuals.append((x0_pred - step_future).detach())
+                if rollout_index == 0:
+                    log_v_pred = v_pred
+                    log_v_target = v_target
+                    log_t = t
+                step_history = torch.cat((step_history[:, :, 1:], x0_pred.detach()), dim=2)
+            loss = torch.stack(rollout_losses).mean()
 
             if not torch.isfinite(loss):
                 optimizer.zero_grad(set_to_none=True)
@@ -987,16 +1111,10 @@ def main() -> None:
                 continue
 
             accelerator.backward(loss)
-            grad_norm = accelerator.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip).item()
+            grad_norm_tensor = accelerator.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
 
-            log_due = should_log_step(
-                step,
-                start_step=start_step,
-                log_interval=args.log_interval,
-                max_steps=args.max_steps,
-            )
-            should_log = accelerator.is_main_process and log_due
             if should_log:
+                grad_norm = grad_norm_tensor.item()
                 raw = accelerator.unwrap_model(model)
                 cgnorms = _component_gnorms(raw)
 
@@ -1004,9 +1122,13 @@ def main() -> None:
             optimizer.zero_grad(set_to_none=True)
 
             lr_scheduler.step()
-            loss_value = loss.item()
+            if should_log:
+                loss_value = loss.item()
+                last_loss_value = loss_value
+            else:
+                loss_value = last_loss_value
             with torch.no_grad():
-                error_buffer.add_batch(eps - v_pred - future)
+                error_buffer.add_batch(torch.cat(rollout_residuals, dim=2))
 
             samples_per_second, steps_per_second = throughput_tracker.update(
                 samples=latents.shape[0] * accelerator.num_processes,
@@ -1023,19 +1145,23 @@ def main() -> None:
             )
 
             if should_log:
+                assert log_v_pred is not None
+                assert log_v_target is not None
+                assert log_t is not None
                 with torch.no_grad():
-                    vp = v_pred.detach().float()
-                    vt = v_target.detach().float()
+                    vp = log_v_pred.detach().float()
+                    vt = log_v_target.detach().float()
                     v_pred_norm = vp.norm(dim=1).mean().item()
                     v_target_norm = vt.norm(dim=1).mean().item()
 
-                    x0_mse = F.mse_loss(eps.detach().float() - vp, future.detach().float()).item()
+                    x0_mse = torch.stack(rollout_x0_mses).mean().item()
+                    rollout_terminal_x0_mse = rollout_x0_mses[-1].item()
 
                     vp_flat = vp.flatten(start_dim=1)
                     vt_flat = vt.flatten(start_dim=1)
                     cos_sim = F.cosine_similarity(vp_flat, vt_flat, dim=1).mean().item()
 
-                    t_vals = t.detach().float()
+                    t_vals = log_t.detach().float()
                     loss_per_sample = (vp - vt).pow(2).flatten(start_dim=1).mean(dim=1)
                     t_low = t_vals < 1.0 / 3.0
                     t_mid = (t_vals >= 1.0 / 3.0) & (t_vals < 2.0 / 3.0)
@@ -1051,6 +1177,8 @@ def main() -> None:
                     "elapsed_s": round(elapsed_s, 1),
                     "loss": loss_value,
                     "x0_mse": x0_mse,
+                    "rollout_terminal_x0_mse": rollout_terminal_x0_mse,
+                    "train_rollout_latents": int(args.train_rollout_latents),
                     "v_cos_sim": cos_sim,
                     "loss_t_early": loss_t_early,
                     "loss_t_mid": loss_t_mid,
@@ -1058,13 +1186,14 @@ def main() -> None:
                     "grad_norm": grad_norm,
                     **{f"grad_norm_{k}": v for k, v in cgnorms.items()},
                     "lr": float(lr_scheduler.get_last_lr()[0]),
-                    "t_mean": float(t.mean().item()),
-                    "t_std": float(t.std().item()),
+                    "t_mean": float(log_t.mean().item()),
+                    "t_std": float(log_t.std().item()),
                     "v_pred_norm": v_pred_norm,
                     "v_target_norm": v_target_norm,
                     "error_buffer_size": len(error_buffer),
                     "samples_per_sec": round(samples_per_second, 1),
                     "steps_per_sec": round(steps_per_second, 2),
+                    **posterior_noise_stats,
                 }
                 train_entry.update(gpu_stats(device))
                 metrics.append(train_entry)
@@ -1110,6 +1239,10 @@ def main() -> None:
                     loader=eval_loader,
                     device=device,
                     context_latents=args.context_latents,
+                    eval_rollout_latents=args.eval_rollout_latents,
+                    eval_rollout_samples=args.eval_rollout_samples,
+                    eval_rollout_ode_steps=args.eval_rollout_ode_steps,
+                    eval_rollout_ode_sampler=args.eval_rollout_ode_sampler,
                     accelerator=accelerator,
                     loss_type=args.flow_loss,
                     huber_delta=args.huber_delta,
@@ -1131,6 +1264,11 @@ def main() -> None:
                     f"gnorm={grad_norm:.2f} "
                     + " ".join(f"{k}={v:.2f}" for k, v in eval_cgnorms.items())
                 )
+                if "rollout_mse" in eval_metrics:
+                    eval_line += (
+                        f" rollout_mse={eval_metrics['rollout_mse']:.6f}"
+                        f" terminal={eval_metrics['rollout_terminal_mse']:.6f}"
+                    )
 
                 is_new_best = eval_metrics["flow_loss"] < best_eval
                 if is_new_best:
@@ -1211,7 +1349,6 @@ def main() -> None:
                             total_latents=_preview_length,
                             ode_steps=args.preview_ode_steps,
                             ode_sampler=args.preview_ode_sampler,
-                            action_cfg_scale=args.preview_action_cfg_scale,
                             accelerator=accelerator,
                         )
                         torch.cuda.synchronize()

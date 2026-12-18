@@ -63,6 +63,23 @@ def add_optimizer_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _params_support_fused_adamw(params) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    materialized = list(params)
+    if not materialized:
+        return False
+    tensors: list[torch.Tensor] = []
+    if isinstance(materialized[0], dict):
+        for group in materialized:
+            tensors.extend(group.get("params", []))
+    else:
+        tensors = materialized
+    if not tensors:
+        return False
+    return all(isinstance(p, torch.Tensor) and p.is_cuda and p.is_floating_point() for p in tensors)
+
+
 def build_optimizer(
     params,
     *,
@@ -72,14 +89,118 @@ def build_optimizer(
     betas: tuple[float, float] = (0.9, 0.999),
 ) -> Optimizer:
     if optimizer_name == "adamw":
-        return AdamW(params, lr=lr, weight_decay=weight_decay, betas=betas)
+        param_list = list(params)
+        use_fused = _params_support_fused_adamw(param_list)
+        if use_fused:
+            try:
+                return AdamW(param_list, lr=lr, weight_decay=weight_decay, betas=betas, fused=True)
+            except (RuntimeError, TypeError):
+                pass
+        return AdamW(param_list, lr=lr, weight_decay=weight_decay, betas=betas)
     if optimizer_name == "lion":
         try:
             from lion_pytorch import Lion
         except ImportError as exc:
             raise ImportError("--optimizer lion requires the lion-pytorch package to be installed.") from exc
         return Lion(params, lr=lr, weight_decay=weight_decay, betas=betas)
+    if optimizer_name == "muon":
+        from src.training.muon import Muon, make_muon_param_groups
+
+        return Muon(
+            make_muon_param_groups(
+                params,
+                lr=lr,
+                weight_decay=weight_decay,
+                adamw_betas=betas,
+            )
+        )
     raise ValueError(f"Unsupported optimizer: {optimizer_name}")
+
+
+class ResidualErrorBuffer:
+    """Zero-sync GPU ring buffer of prediction residuals for history perturbation."""
+
+    def __init__(self, capacity: int, *, clip_abs: float = 0.0) -> None:
+        self.capacity = int(capacity)
+        self.clip_abs = max(float(clip_abs), 0.0)
+        self._buffer: torch.Tensor | None = None
+        self._size: int = 0
+        self._write_idx: int = 0
+
+    def enabled(self) -> bool:
+        return self.capacity > 0
+
+    def __len__(self) -> int:
+        return self._size
+
+    def clear(self) -> None:
+        self._size = 0
+        self._write_idx = 0
+
+    def add_batch(self, residual: torch.Tensor) -> None:
+        if not self.enabled() or residual.shape[0] == 0:
+            return
+        residual = residual.detach()
+        # Sanitize non-finite entries entirely on-device (avoids boolean-index CUDA sync).
+        if self.clip_abs > 0:
+            residual = torch.nan_to_num(
+                residual,
+                nan=0.0,
+                posinf=self.clip_abs,
+                neginf=-self.clip_abs,
+            ).clamp(-self.clip_abs, self.clip_abs)
+        else:
+            residual = torch.nan_to_num(residual, nan=0.0, posinf=0.0, neginf=0.0)
+
+        sample_shape = tuple(residual.shape[1:])
+        if (
+            self._buffer is None
+            or tuple(self._buffer.shape[1:]) != sample_shape
+            or self._buffer.device != residual.device
+            or self._buffer.dtype != residual.dtype
+        ):
+            self._buffer = torch.empty(
+                (self.capacity, *sample_shape),
+                device=residual.device,
+                dtype=residual.dtype,
+            )
+            self._size = 0
+            self._write_idx = 0
+
+        batch = int(residual.shape[0])
+        if batch >= self.capacity:
+            self._buffer.copy_(residual[-self.capacity:])
+            self._size = self.capacity
+            self._write_idx = 0
+            return
+
+        first = min(batch, self.capacity - self._write_idx)
+        self._buffer[self._write_idx : self._write_idx + first].copy_(residual[:first])
+        rem = batch - first
+        if rem > 0:
+            self._buffer[:rem].copy_(residual[first:])
+        self._write_idx = (self._write_idx + batch) % self.capacity
+        self._size = min(self.capacity, self._size + batch)
+
+    def sample(
+        self,
+        batch_size: int,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        latents: int,
+    ) -> torch.Tensor | None:
+        if self._size == 0 or self._buffer is None:
+            return None
+        indices = torch.randint(0, self._size, (batch_size,), device=self._buffer.device)
+        out = self._buffer.index_select(0, indices).to(device=device, dtype=dtype)
+        time_count = int(out.shape[2])
+        if time_count < latents:
+            repeats = int(math.ceil(latents / time_count))
+            out = out.repeat(1, 1, repeats, 1, 1)[:, :, :latents]
+        elif time_count > latents:
+            out = out[:, :, :latents]
+        return out
 
 
 def make_output_dir(

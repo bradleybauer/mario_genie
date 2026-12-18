@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+import numpy as np
 import torch
 from accelerate import Accelerator
 from accelerate.utils import DistributedDataParallelKwargs, ProjectConfiguration
@@ -58,13 +59,16 @@ def split_train_eval_dataset(
     eval_samples: int,
     seed: int,
 ) -> tuple[Dataset, Dataset | None]:
-    if eval_samples <= 0 or len(dataset) <= eval_samples:
+    total = len(dataset)
+    if eval_samples <= 0 or total <= eval_samples:
         return dataset, None
 
-    generator = torch.Generator().manual_seed(seed)
-    permutation = torch.randperm(len(dataset), generator=generator)
-    eval_indices = permutation[:eval_samples].tolist()
-    train_indices = permutation[eval_samples:].tolist()
+    rng = np.random.default_rng(seed)
+    idx_dtype = np.int32 if total < (1 << 31) else np.int64
+    eval_indices = rng.choice(total, size=eval_samples, replace=False).astype(idx_dtype)
+    eval_mask = np.zeros(total, dtype=np.bool_)
+    eval_mask[eval_indices] = True
+    train_indices = np.flatnonzero(~eval_mask).astype(idx_dtype)
     return Subset(dataset, train_indices), Subset(dataset, eval_indices)
 
 

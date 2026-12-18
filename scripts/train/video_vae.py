@@ -133,6 +133,8 @@ def build_model_config(
         "next_frame_weight": float(args.next_frame_weight),
         "kl_free_bits": float(args.kl_free_bits),
         "temporal_smooth_weight": float(args.temporal_smooth_weight),
+        "decoder_latent_noise_std": float(args.decoder_latent_noise_std),
+        "decoder_latent_noise_prob": float(args.decoder_latent_noise_prob),
     }
 
 
@@ -142,6 +144,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default=None)
     parser.add_argument("--clip-frames", type=int, default=64)
+    parser.add_argument(
+        "--dataset-stride",
+        type=int,
+        default=1,
+        help="Window stride in frames (with --clip-frames 1, --dataset-stride 2 halves RAM while keeping 30 FPS coverage).",
+    )
     parser.add_argument(
         "--frame-size",
         type=int,
@@ -265,6 +273,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Distribution JSON filename in --data-dir used to sample palette replacements for input corruption.",
     )
     parser.add_argument(
+        "--decoder-latent-noise-std",
+        type=float,
+        default=0.0,
+        help="Max std of uniform Gaussian noise σ~U(0, std) injected into latents before the decoder during training (0=disabled).",
+    )
+    parser.add_argument(
+        "--decoder-latent-noise-prob",
+        type=float,
+        default=0.75,
+        help="Per-frame probability of applying --decoder-latent-noise-std during training (remaining frames stay clean).",
+    )
+    parser.add_argument(
+        "--eval-latent-noise-std",
+        type=float,
+        default=0.25,
+        help="Normalized Gaussian noise std used to measure noisy-latent decoder robustness during eval (0=disabled).",
+    )
+    parser.add_argument(
         "--use-gan",
         action="store_true",
         help="Enable adversarial training with a compact discriminator.",
@@ -382,6 +408,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(raw_argv)
     if args.clip_frames <= 0:
         parser.error("--clip-frames must be > 0")
+    if args.dataset_stride <= 0:
+        parser.error("--dataset-stride must be > 0")
     if args.eval_batch_size is not None and args.eval_batch_size <= 0:
         parser.error("--eval-batch-size must be > 0")
     if args.gradient_accumulation_steps < 1:
@@ -396,6 +424,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--palette-aug-sample-prob must be in [0, 1]")
     if not (0.0 <= args.palette_aug_prob <= 1.0):
         parser.error("--palette-aug-prob must be in [0, 1]")
+    if args.decoder_latent_noise_std < 0.0:
+        parser.error("--decoder-latent-noise-std must be >= 0")
+    if not (0.0 <= args.decoder_latent_noise_prob <= 1.0):
+        parser.error("--decoder-latent-noise-prob must be in [0, 1]")
+    if args.eval_latent_noise_std < 0.0:
+        parser.error("--eval-latent-noise-std must be >= 0")
     if not (0.0 <= args.dropout < 1.0):
         parser.error("--dropout must be in [0, 1)")
     if not (0.0 <= args.predictive_max_drop_ratio <= 1.0):
@@ -811,8 +845,11 @@ def main() -> None:
                 frame_size=frame_size,
                 include_actions=use_aux_actions,
                 include_sprite_masks=use_sprite_masks,
+                stride=args.dataset_stride,
                 num_workers=args.num_workers,
                 system_info=system_info,
+                shard_rank=accelerator.process_index,
+                num_shards=accelerator.num_processes,
             )
         if is_main_process:
             console.print(f"[dataset:{stage_label}] Index build complete.")
@@ -892,10 +929,12 @@ def main() -> None:
     if args.temporal_change_boost > 0 and is_main_process:
         console.print(f"[temporal-change] Boost={args.temporal_change_boost:.2f}")
     if use_sprite_masks and is_main_process:
-        sidecar_count = len(list(Path(args.data_dir).glob("*.sprite_mask.npy")))
+        bmz_count = len(list(Path(args.data_dir).glob("*.sprite_mask.bmz")))
+        npy_count = len(list(Path(args.data_dir).glob("*.sprite_mask.npy")))
         console.print(
             f"[sprite-mask] Reconstruction loss multiplier={args.sprite_mask_loss_weight:.3f}; "
-            f"found {sidecar_count} .sprite_mask.npy sidecar(s). Missing masks use weight 1."
+            f"found {bmz_count} .sprite_mask.bmz and {npy_count} .sprite_mask.npy sidecar(s). "
+            "Missing masks use weight 1."
         )
     palette_aug_probs = None
     if args.palette_aug_sample_prob > 0.0 and args.palette_aug_prob > 0.0:
@@ -969,6 +1008,12 @@ def main() -> None:
             "[predictive] Enabled predictive reconstruction: "
             f"max_drop_ratio={args.predictive_max_drop_ratio:.3f}, "
             f"start_step={args.predictive_start_step}"
+        )
+    if args.decoder_latent_noise_std > 0.0 and is_main_process:
+        console.print(
+            "[decoder-noise] Enabled decoder latent noise augmentation: "
+            f"max_std={args.decoder_latent_noise_std:.3f}, "
+            f"prob={args.decoder_latent_noise_prob:.2f}"
         )
     if aux_loss_terms_enabled and is_main_process:
         if args.aux_loss_schedule == "constant":
@@ -1186,6 +1231,11 @@ def main() -> None:
         log_console = progress.console
         train_task = progress.add_task("Training", total=total_train_steps, status="")
         onehot_buffer: torch.Tensor | None = None
+        decoder_noise_std_tensor = (
+            torch.zeros((), device=device, dtype=torch.float32)
+            if args.decoder_latent_noise_std > 0.0
+            else None
+        )
         for step in range(start_step, args.max_steps):
             aux_scale = auxiliary_loss_scale(
                 step,
@@ -1196,6 +1246,11 @@ def main() -> None:
             effective_kl_weight = args.kl_weight * aux_scale
             effective_next_frame_weight = args.next_frame_weight * aux_scale
             effective_temporal_smooth_weight = args.temporal_smooth_weight * aux_scale
+            if decoder_noise_std_tensor is not None:
+                decoder_noise_std_tensor.fill_(args.decoder_latent_noise_std * aux_scale)
+            effective_decoder_noise_std: float | torch.Tensor = (
+                decoder_noise_std_tensor if decoder_noise_std_tensor is not None else 0.0
+            )
             gan_active = args.use_gan and step >= args.gan_start_step
             gan_discr_loss_value = 0.0
             gan_gen_loss_value = 0.0
@@ -1252,6 +1307,8 @@ def main() -> None:
                             input_frames,
                             predictive_reconstruction=predictive_active,
                             predictive_max_drop_ratio=args.predictive_max_drop_ratio,
+                            decoder_latent_noise_std=effective_decoder_noise_std,
+                            decoder_latent_noise_prob=args.decoder_latent_noise_prob,
                         )
                     target_frames = frames.long()
                     recon_logits = outputs.logits
@@ -1546,6 +1603,7 @@ def main() -> None:
                         focal_gamma=args.focal_gamma,
                         temporal_change_boost=args.temporal_change_boost,
                         sprite_mask_loss_weight=args.sprite_mask_loss_weight,
+                        eval_latent_noise_std=args.eval_latent_noise_std,
                         next_frame_predictor=next_frame_predictor,
                         next_frame_weight=effective_next_frame_weight,
                         temporal_smooth_weight=effective_temporal_smooth_weight,
@@ -1580,8 +1638,21 @@ def main() -> None:
 
                         eval_line = (
                             f"eval step={step:06d} loss={eval_metrics['loss']:.4f} "
-                            f"recon={eval_metrics['recon_loss']:.4f} kl={eval_metrics['kl_loss']:.4f}"
+                            f"recon={eval_metrics['recon_loss']:.4f} acc={eval_metrics['accuracy']*100:.2f}% "
+                            f"kl={eval_metrics['kl_loss']:.4f}"
                         )
+                        if "sprite_accuracy" in eval_metrics:
+                            eval_line += f" spr={eval_metrics['sprite_accuracy']*100:.2f}%"
+                        if "noisy_accuracy" in eval_metrics:
+                            eval_line += f" n_acc={eval_metrics['noisy_accuracy']*100:.2f}%"
+                        if "noisy_sprite_accuracy" in eval_metrics:
+                            eval_line += f" n_spr={eval_metrics['noisy_sprite_accuracy']*100:.2f}%"
+                        if "latent_kurtosis" in eval_metrics:
+                            eval_line += (
+                                f" z_std={eval_metrics['latent_std']:.2f}"
+                                f" z_max={eval_metrics['latent_max_abs']:.2f}"
+                                f" kurt={eval_metrics['latent_kurtosis']:.2f}"
+                            )
 
                         if preview is not None:
                             save_video_preview(

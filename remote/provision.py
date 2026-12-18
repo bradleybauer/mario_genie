@@ -8,6 +8,7 @@ Usage:
     python remote/provision.py up --sort dlperf_per_dollar  # sort by DL perf per dollar
     python remote/provision.py up --gpu RTX_5090   # filter by GPU type
     python remote/provision.py up --min-vram-gb 48 # require at least 48 GB VRAM
+    python remote/provision.py up --min-ram-gb 256 # require at least 256 GB host RAM
     python remote/provision.py up --min-dlp-per-dollar 100  # require at least 100 DLP/$
     python remote/provision.py up --num-gpus 2     # require 2 GPUs per instance
     python remote/provision.py up --num-gpus any   # allow any GPU count
@@ -26,7 +27,7 @@ import requests
 API = "https://console.vast.ai/api/v0"
 CONFIG_PATH = Path(__file__).resolve().parent / "config.py"
 
-IMAGE = "vastai/pytorch:cuda-13.0.2-auto"
+IMAGE = "vastai/base-image:cuda-13.0.3-auto"
 
 SORT_OPTIONS = {
     "price": ["dph_total", "asc"],
@@ -35,6 +36,7 @@ SORT_OPTIONS = {
     "dlperf_per_dollar": ["dlperf_per_dphtotal", "desc"],
     "dolar": ["dlperf_per_dphtotal", "desc"],
     "vram": ["gpu_ram", "desc"],
+    "ram": ["cpu_ram", "desc"],
     "bw": ["gpu_mem_bw", "desc"],
 }
 
@@ -54,6 +56,7 @@ FILTERS = {
 }
 
 DEFAULT_MIN_VRAM_GB = 39
+DEFAULT_MIN_RAM_GB = 99
 DEFAULT_MIN_DLP_PER_DOLLAR = 100.0
 DEFAULT_NUM_GPUS = FILTERS["num_gpus"]["eq"]
 DEFAULT_NUM_GPUS_ARG = "__default__"
@@ -124,10 +127,14 @@ def _parse_num_gpus(value: str) -> int | None:
     return num_gpus
 
 
-def _resolve_up_filters(args: argparse.Namespace) -> tuple[int, float, int | None]:
+def _resolve_up_filters(args: argparse.Namespace) -> tuple[int, int | None, float, int | None]:
     min_vram_gb = args.min_vram_gb
     if min_vram_gb is None:
         min_vram_gb = 1 if args.all else DEFAULT_MIN_VRAM_GB
+
+    min_ram_gb = getattr(args, "min_ram_gb", None)
+    if min_ram_gb is None:
+        min_ram_gb = None if args.all else DEFAULT_MIN_RAM_GB
 
     min_dlp_per_dollar = args.min_dlp_per_dollar
     if min_dlp_per_dollar is None:
@@ -137,7 +144,7 @@ def _resolve_up_filters(args: argparse.Namespace) -> tuple[int, float, int | Non
     if num_gpus == DEFAULT_NUM_GPUS_ARG:
         num_gpus = None if args.all else DEFAULT_NUM_GPUS
 
-    return min_vram_gb, min_dlp_per_dollar, num_gpus
+    return min_vram_gb, min_ram_gb, min_dlp_per_dollar, num_gpus
 
 
 def _search(
@@ -147,6 +154,7 @@ def _search(
     gpu: str | None = None,
     num_gpus: int | None = 1,
     min_vram_gb: int = DEFAULT_MIN_VRAM_GB,
+    min_ram_gb: int | None = DEFAULT_MIN_RAM_GB,
     all_offers: bool = False,
 ) -> list[dict]:
     body = {
@@ -158,6 +166,10 @@ def _search(
         body["type"] = "on-demand"
         body.update(FILTERS)
     body["gpu_ram"] = {"gte": min_vram_gb * 1000}
+    if min_ram_gb is None:
+        body.pop("cpu_ram", None)
+    else:
+        body["cpu_ram"] = {"gte": min_ram_gb * 1000}
     if num_gpus is None:
         body.pop("num_gpus", None)
     else:
@@ -270,11 +282,13 @@ def _print_table(headers: tuple, rows: list[tuple]) -> None:
 
 
 def cmd_up(api_key: str, args: argparse.Namespace) -> None:
-    min_vram_gb, min_dlp_per_dollar, num_gpus = _resolve_up_filters(args)
+    min_vram_gb, min_ram_gb, min_dlp_per_dollar, num_gpus = _resolve_up_filters(args)
     if args.disk <= 0:
         sys.exit("Disk size must be a positive integer number of GB.")
     if min_vram_gb <= 0:
         sys.exit("Minimum VRAM must be a positive integer number of GB.")
+    if min_ram_gb is not None and min_ram_gb <= 0:
+        sys.exit("Minimum RAM must be a positive integer number of GB.")
     if min_dlp_per_dollar < 0:
         sys.exit("Minimum DLP/$ must be non-negative.")
     if num_gpus is not None and num_gpus <= 0:
@@ -284,12 +298,13 @@ def cmd_up(api_key: str, args: argparse.Namespace) -> None:
     gpu_count_msg = "any GPU count" if num_gpus is None else f"{num_gpus} GPU(s)"
     print(f"Searching for offers (sort: {args.sort}{gpu_msg}) ...")
     if args.all:
-        print(f"  Filters: {gpu_count_msg}, ≥{min_vram_gb} GB VRAM, requested disk {args.disk} GB, no built-in constraints")
+        ram_msg = f", ≥{min_ram_gb} GB RAM" if min_ram_gb is not None else ""
+        print(f"  Filters: {gpu_count_msg}{ram_msg}, ≥{min_vram_gb} GB VRAM, requested disk {args.disk} GB, no built-in constraints")
     else:
         cores = FILTERS.get("cpu_cores", {}).get("gte", "?")
-        ram_gb = int(FILTERS.get("cpu_ram", {}).get("gte", 0) / 1000)
         inet = FILTERS.get("inet_down", {}).get("gte", "?")
-        print(f"  Filters: {gpu_count_msg}, ≥{cores} cores, ≥{ram_gb} GB RAM, ≥{min_vram_gb} GB VRAM, ≥{inet} Mbps")
+        ram_msg = f"≥{min_ram_gb} GB RAM" if min_ram_gb is not None else "any RAM"
+        print(f"  Filters: {gpu_count_msg}, ≥{cores} cores, {ram_msg}, ≥{min_vram_gb} GB VRAM, ≥{inet} Mbps")
     offers = _search(
         api_key,
         args.disk,
@@ -297,6 +312,7 @@ def cmd_up(api_key: str, args: argparse.Namespace) -> None:
         gpu=args.gpu,
         num_gpus=num_gpus,
         min_vram_gb=min_vram_gb,
+        min_ram_gb=min_ram_gb,
         all_offers=args.all,
     )
     if not offers:
@@ -403,12 +419,28 @@ def cmd_up(api_key: str, args: argparse.Namespace) -> None:
         sys.exit("No instances became ready.")
 
 
+def _format_wait_status(inst: dict | None) -> str:
+    if not inst:
+        return "not listed yet"
+    status = inst.get("actual_status") or "pending"
+    lines = [line.strip() for line in (inst.get("status_msg") or "").splitlines() if line.strip()]
+    if not lines:
+        return status
+    last_line = lines[-1]
+    if len(last_line) > 80:
+        last_line = last_line[:77] + "..."
+    return f"{status}: {last_line}"
+
+
 def _wait(api_key: str, ids: list[int], timeout: int) -> list[dict]:
     start = time.time()
     ready = {}
     while len(ready) < len(ids):
         if time.time() - start > timeout:
+            pending_ids = [str(iid) for iid in ids if iid not in ready]
             print(f"  Timeout ({timeout}s) — {len(ready)}/{len(ids)} ready")
+            print(f"  Pending instance(s) may still be loading on Vast.ai: {' '.join(pending_ids)}")
+            print("  Run `provision.py ls` to check status, `provision.py update-config` once running, or `provision.py down <id>` to destroy.")
             break
         by_id = {i["id"]: i for i in _instances(api_key)}
         for iid in ids:
@@ -420,7 +452,13 @@ def _wait(api_key: str, ids: list[int], timeout: int) -> list[dict]:
                 conn = _ssh_info(inst)
                 print(f"    {iid} ready @ {conn[0]}:{conn[1]}")
         if len(ready) < len(ids):
-            print(f"    {len(ids) - len(ready)} pending ... ({int(time.time() - start)}s)")
+            elapsed = int(time.time() - start)
+            details = ", ".join(
+                f"{iid} [{_format_wait_status(by_id.get(iid))}]"
+                for iid in ids
+                if iid not in ready
+            )
+            print(f"    {len(ids) - len(ready)} pending ({elapsed}s) — {details}")
             time.sleep(15)
     return list(ready.values())
 
@@ -624,6 +662,7 @@ examples:
     provision.py up --all                Show all offers that satisfy the requested disk size
   provision.py up --gpu RTX_5090        Only show RTX 5090 offers
     provision.py up --min-vram-gb 48      Only show offers with at least 48 GB VRAM
+    provision.py up --min-ram-gb 256      Only show offers with at least 256 GB host RAM
         provision.py up --num-gpus 2          Only show 2-GPU offers
         provision.py up --num-gpus any        Allow any GPU count
   provision.py up --sort dlperf         Sort by DL performance
@@ -640,6 +679,7 @@ sort keys (comma-separated):
     dlperf_per_dollar  DL perf per dollar descending (default)
     dolar    Alias for DL perf per dollar descending
   vram     GPU memory descending
+  ram      Host CPU RAM descending
   bw       GPU memory bandwidth descending
 """,
     )
@@ -660,9 +700,18 @@ sort keys (comma-separated):
     up.add_argument("--timeout", type=int, default=600, help="Seconds to wait for instances to become ready (default: 600)")
     up.add_argument("--all", action="store_true", help="Show all offers for the requested disk size by disabling built-in defaults like on-demand-only, CPU/network floors, and verification filters")
     up.add_argument("--sort", default="dlperf_per_dollar",
-                    help="Sort keys, comma-separated: price,dlperf,value,dlperf_per_dollar,dolar,vram,bw (default: dlperf_per_dollar)")
+                    help="Sort keys, comma-separated: price,dlperf,value,dlperf_per_dollar,dolar,vram,ram,bw (default: dlperf_per_dollar)")
     up.add_argument("--gpu", default=None, help="Filter by GPU type, e.g. RTX_5090, RTX_4090")
     up.add_argument("--min-vram-gb", type=int, default=None, metavar="GB", help="Minimum GPU VRAM in GB (default: 39, or 1 with --all)")
+    up.add_argument(
+        "--min-ram-gb",
+        "--min-ram",
+        dest="min_ram_gb",
+        type=int,
+        default=None,
+        metavar="GB",
+        help="Minimum host CPU RAM in GB (default: 99, or no minimum with --all)",
+    )
     up.add_argument("--min-dlp-per-dollar", type=float, default=None, metavar="DLP/$", help="Minimum DL performance per dollar to show (default: 100, or 0 with --all)")
     up.add_argument("--num-gpus", type=_parse_num_gpus, default=DEFAULT_NUM_GPUS_ARG, help="Require this many GPUs per instance, or 'any' to disable the filter (default: 1, or any with --all)")
 

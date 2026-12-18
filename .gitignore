@@ -3,7 +3,11 @@
 !/src/data/**
 checkpoints
 results
+eval_results
+mg3
+/previews_rollout_step_*.gif
 *__pycache__*
+.venv
 .vscode
 .env
 *api_key*

@@ -121,6 +121,7 @@ def evaluate_video_vae(
     focal_gamma: float = 0.0,
     temporal_change_boost: float = 0.0,
     sprite_mask_loss_weight: float = 1.0,
+    eval_latent_noise_std: float = 0.0,
     next_frame_predictor: torch.nn.Module | None = None,
     next_frame_weight: float = 0.0,
     temporal_smooth_weight: float = 0.0,
@@ -130,6 +131,7 @@ def evaluate_video_vae(
     autocast_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[dict[str, float], tuple[torch.Tensor, torch.Tensor] | None]:
     model.eval()
+    decode_model = accelerator.unwrap_model(model) if accelerator is not None else model
     aux_modules = [next_frame_predictor]
     module_modes = [
         (module, module.training)
@@ -140,12 +142,23 @@ def evaluate_video_vae(
         module.eval()
     recon_losses: list[float] = []
     accuracies: list[float] = []
+    sprite_correct = 0.0
+    sprite_total = 0.0
+    noisy_accuracies: list[float] = []
+    noisy_sprite_correct = 0.0
+    noisy_sprite_total = 0.0
+    latent_stds: list[float] = []
+    latent_kurtoses: list[float] = []
+    latent_max_abs = 0.0
     kl_losses: list[float] = []
     raw_kl_losses: list[float] = []
     next_frame_losses: list[float] = []
     temporal_smooth_losses: list[float] = []
     preview: tuple[torch.Tensor, torch.Tensor] | None = None
     onehot_buffer: torch.Tensor | None = None
+    noise_gen = torch.Generator(device=device) if eval_latent_noise_std > 0.0 else None
+    if noise_gen is not None:
+        noise_gen.manual_seed(12345)
 
     def autocast_context():
         if accelerator is not None:
@@ -164,17 +177,18 @@ def evaluate_video_vae(
             recon_logits = outputs.logits
             recon_targets = frames
 
+            sprite_mask_raw = batch.get("sprite_mask")
+            sprite_mask_dev = sprite_mask_raw.to(device, non_blocking=True).bool() if sprite_mask_raw is not None else None
+
             pixel_weight = None
             if temporal_change_boost > 0:
                 pixel_weight = temporal_change_weight(frames, boost=temporal_change_boost)
-            if sprite_mask_loss_weight != 1.0:
-                sprite_mask = batch.get("sprite_mask")
-                if sprite_mask is not None:
-                    pixel_weight = apply_binary_mask_loss_weight(
-                        pixel_weight,
-                        sprite_mask.to(device, non_blocking=True),
-                        weight=sprite_mask_loss_weight,
-                    )
+            if sprite_mask_loss_weight != 1.0 and sprite_mask_dev is not None:
+                pixel_weight = apply_binary_mask_loss_weight(
+                    pixel_weight,
+                    sprite_mask_dev,
+                    weight=sprite_mask_loss_weight,
+                )
 
             recon_loss = focal_cross_entropy(
                 recon_logits,
@@ -183,6 +197,43 @@ def evaluate_video_vae(
                 pixel_weight=pixel_weight,
             )
             accuracy = multiclass_accuracy(recon_logits, recon_targets)
+            if sprite_mask_dev is not None:
+                spr_n = int(sprite_mask_dev.sum().item())
+                if spr_n > 0:
+                    pred_idx = recon_logits.argmax(dim=1)
+                    sprite_correct += float((pred_idx[sprite_mask_dev] == recon_targets[sprite_mask_dev]).sum().item())
+                    sprite_total += float(spr_n)
+
+            mu_f = outputs.posterior_mean.detach().float()
+            mu_std = float(mu_f.std().clamp_min(1e-6).item())
+            latent_stds.append(mu_std)
+            latent_max_abs = max(latent_max_abs, float(mu_f.abs().max().item()))
+            latent_kurtoses.append(float((((mu_f - mu_f.mean()) / mu_std) ** 4).mean().item()))
+
+            if eval_latent_noise_std > 0.0 and hasattr(decode_model, "decode"):
+                eps = torch.randn(
+                    outputs.posterior_mean.shape,
+                    generator=noise_gen,
+                    device=device,
+                    dtype=torch.float32,
+                )
+                noisy_z = (mu_f + (float(eval_latent_noise_std) * mu_std) * eps).to(dtype=outputs.posterior_mean.dtype)
+                with autocast_context():
+                    noisy_logits = decode_model.decode(
+                        noisy_z,
+                        output_shape=(frames.shape[1], frames.shape[2], frames.shape[3]),
+                    )
+                noisy_accuracies.append(multiclass_accuracy(noisy_logits, recon_targets).item())
+                if sprite_mask_dev is not None:
+                    spr_n = int(sprite_mask_dev.sum().item())
+                    if spr_n > 0:
+                        noisy_pred = noisy_logits.argmax(dim=1)
+                        noisy_sprite_correct += float(
+                            (noisy_pred[sprite_mask_dev] == recon_targets[sprite_mask_dev]).sum().item()
+                        )
+                        noisy_sprite_total += float(spr_n)
+                del noisy_z, noisy_logits
+
             kl_loss = vae_kl_loss(outputs.posterior_mean, outputs.posterior_logvar, free_bits=kl_free_bits)
             if kl_free_bits > 0.0:
                 raw_kl_loss = vae_kl_loss(outputs.posterior_mean, outputs.posterior_logvar)
@@ -227,6 +278,9 @@ def evaluate_video_vae(
     mean_raw_kl = float(np.mean(raw_kl_losses)) if raw_kl_losses else mean_kl
     mean_next_frame = float(np.mean(next_frame_losses)) if next_frame_losses else 0.0
     mean_temporal_smooth = float(np.mean(temporal_smooth_losses)) if temporal_smooth_losses else 0.0
+    mean_noisy_acc = float(np.mean(noisy_accuracies)) if noisy_accuracies else 0.0
+    mean_latent_std = float(np.mean(latent_stds)) if latent_stds else 0.0
+    mean_latent_kurt = float(np.mean(latent_kurtoses)) if latent_kurtoses else 0.0
     if aggregate_losses and accelerator is not None and accelerator.num_processes > 1:
         local_stats = torch.tensor(
             [
@@ -237,6 +291,14 @@ def evaluate_video_vae(
                 float(np.sum(next_frame_losses)),
                 float(np.sum(temporal_smooth_losses)),
                 float(len(recon_losses)),
+                float(sprite_correct),
+                float(sprite_total),
+                float(np.sum(noisy_accuracies)),
+                float(len(noisy_accuracies)),
+                float(noisy_sprite_correct),
+                float(noisy_sprite_total),
+                float(np.sum(latent_stds)),
+                float(np.sum(latent_kurtoses)),
             ],
             device=device,
             dtype=torch.float64,
@@ -249,10 +311,23 @@ def evaluate_video_vae(
         mean_raw_kl = float(reduced_stats[3].item() / denom)
         mean_next_frame = float(reduced_stats[4].item() / denom)
         mean_temporal_smooth = float(reduced_stats[5].item() / denom)
+        sprite_correct = float(reduced_stats[7].item())
+        sprite_total = float(reduced_stats[8].item())
+        noisy_denom = float(reduced_stats[10].item())
+        mean_noisy_acc = float(reduced_stats[9].item() / noisy_denom) if noisy_denom > 0.0 else 0.0
+        noisy_sprite_correct = float(reduced_stats[11].item())
+        noisy_sprite_total = float(reduced_stats[12].item())
+        mean_latent_std = float(reduced_stats[13].item() / denom)
+        mean_latent_kurt = float(reduced_stats[14].item() / denom)
+        max_abs_t = torch.tensor([latent_max_abs], device=device, dtype=torch.float64)
+        latent_max_abs = float(accelerator.reduce(max_abs_t, reduction="max").item())
     metrics = {
         "recon_loss": mean_recon,
         "accuracy": mean_accuracy,
         "kl_loss": mean_kl,
+        "latent_std": mean_latent_std,
+        "latent_max_abs": latent_max_abs,
+        "latent_kurtosis": mean_latent_kurt,
         "loss": (
             mean_recon
             + kl_weight * mean_kl
@@ -260,6 +335,13 @@ def evaluate_video_vae(
             + temporal_smooth_weight * mean_temporal_smooth
         ),
     }
+    if sprite_total > 0.0:
+        metrics["sprite_accuracy"] = sprite_correct / sprite_total
+    if eval_latent_noise_std > 0.0 and (noisy_accuracies or (aggregate_losses and accelerator is not None and accelerator.num_processes > 1)):
+        metrics["eval_latent_noise_std"] = float(eval_latent_noise_std)
+        metrics["noisy_accuracy"] = mean_noisy_acc
+        if noisy_sprite_total > 0.0:
+            metrics["noisy_sprite_accuracy"] = noisy_sprite_correct / noisy_sprite_total
     if next_frame_predictor is not None:
         metrics["next_frame_loss"] = mean_next_frame
     if temporal_smooth_weight > 0:

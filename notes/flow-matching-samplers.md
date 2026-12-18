@@ -135,7 +135,6 @@ Pros:
 
 - cheapest per denoising step
 - simple and stable to implement
-- easy to combine with action CFG
 
 Cons:
 

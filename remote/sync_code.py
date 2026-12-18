@@ -31,7 +31,9 @@ def sync_worker(worker):
         [
             str(PROJECT_ROOT / "src"),
             str(PROJECT_ROOT / "scripts"),
-            str(PROJECT_ROOT / "environment.yml"),
+            str(PROJECT_ROOT / "pyproject.toml"),
+            str(PROJECT_ROOT / "uv.lock"),
+            str(PROJECT_ROOT / ".python-version"),
         ],
         f"{worker.project_dir}/",
         extra_args=[

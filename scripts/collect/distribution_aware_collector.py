@@ -14,14 +14,13 @@ by adding extra RAM addresses to BALANCE_DIMS below.
 
 Usage
 -----
-  conda activate mario
-  python scripts/targeted_collect.py
+  uv run python scripts/collect/distribution_aware_collector.py
 
   # Override bin width (default 128 pixels)
-  python scripts/targeted_collect.py --bin-width 64
+  uv run python scripts/collect/distribution_aware_collector.py --bin-width 64
 
   # Dry-run: just print what would be launched
-  python scripts/targeted_collect.py --dry-run
+  uv run python scripts/collect/distribution_aware_collector.py --dry-run
 """
 from __future__ import annotations
 

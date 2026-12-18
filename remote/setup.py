@@ -33,7 +33,9 @@ def setup_worker(worker):
         [
             str(PROJECT_ROOT / "src"),
             str(PROJECT_ROOT / "scripts"),
-            str(PROJECT_ROOT / "environment.yml"),
+            str(PROJECT_ROOT / "pyproject.toml"),
+            str(PROJECT_ROOT / "uv.lock"),
+            str(PROJECT_ROOT / ".python-version"),
         ],
         f"{worker.project_dir}/",
         extra_args=["--exclude=__pycache__", "--quiet"],
@@ -47,13 +49,13 @@ def setup_worker(worker):
         "command -v cargo-binstall >/dev/null 2>&1 || cargo install cargo-binstall && "
         "command -v zellij >/dev/null 2>&1 || BINSTALL_DISABLE_TELEMETRY=true cargo binstall --no-confirm zellij && "
         "touch ~/.no_auto_tmux && "
-        ". /opt/miniforge3/etc/profile.d/conda.sh && "
+        "command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh && "
+        'if [ -f "$HOME/.local/bin/env" ]; then . "$HOME/.local/bin/env"; else export PATH="$HOME/.local/bin:$PATH"; fi && '
         f"cd {worker.project_dir} && "
-        "conda env remove -n mario -y >/dev/null 2>&1 || true && "
-        "conda env create -f environment.yml && "
+        "uv sync --frozen && "
         "grep -qxF '. $HOME/.cargo/env' ~/.bashrc || echo '. $HOME/.cargo/env' >> ~/.bashrc && "
-        "grep -qxF '. /opt/miniforge3/etc/profile.d/conda.sh' ~/.bashrc || echo '. /opt/miniforge3/etc/profile.d/conda.sh' >> ~/.bashrc && "
-        "grep -qxF 'conda activate mario' ~/.bashrc || echo 'conda activate mario' >> ~/.bashrc && "
+        'grep -qxF \'export PATH="$HOME/.local/bin:$PATH"\' ~/.bashrc || echo \'export PATH="$HOME/.local/bin:$PATH"\' >> ~/.bashrc && '
+        f"grep -qxF '. {worker.project_dir}/.venv/bin/activate' ~/.bashrc || echo '. {worker.project_dir}/.venv/bin/activate' >> ~/.bashrc && "
         "grep -qxF 'alias py=python' ~/.bashrc || echo 'alias py=python' >> ~/.bashrc && "
         f"grep -qxF 'cd {worker.project_dir}' ~/.bashrc || echo 'cd {worker.project_dir}' >> ~/.bashrc"
     ), capture=True)

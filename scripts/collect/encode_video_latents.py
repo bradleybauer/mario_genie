@@ -3,7 +3,7 @@
 
 Reads data/normalized/*.npz, encodes each recording's frames through a frozen
 video VAE, and writes per-recording .npz files to data/latents/ containing
-latents (float16) and actions.
+posterior means as latents (float16), posterior log variances (float16), and actions.
 
 Usage:
     python scripts/encode_latents.py --video-vae-checkpoint checkpoints/my_vae/video_vae_best.pt
@@ -43,6 +43,7 @@ from src.models.video_vae import VideoVAE, resolve_latent_grid_size
 from src.models.video_vit_vae import VideoViTVAE
 from src.data.video_frames import SUPPORTED_FRAME_SIZES, resize_palette_frames, validate_frame_size
 from src.path_utils import serialize_project_path
+from src.training.training_utils import create_accelerator_runtime
 
 console = Console()
 
@@ -74,6 +75,9 @@ def parse_args() -> argparse.Namespace:
                         help="Use torch.autocast for encoding.")
     parser.add_argument("--autocast-dtype", type=str, default="bfloat16",
                         choices=["float16", "bfloat16"])
+    parser.add_argument("--mixed-precision", type=str, default="bf16",
+                        choices=["no", "fp16", "bf16"],
+                        help="Mixed precision mode passed to Accelerator.")
     parser.add_argument("--no-auto-batch-shrink", action="store_true",
                         help="Disable automatic batch-frames reduction on CUDA OOM.")
     parser.add_argument("--overwrite", action="store_true",
@@ -187,6 +191,10 @@ def load_video_vae(
             temporal_position_encoding=str(config_value(model_cfg, training_cfg, cfg, "vit_temporal_position_encoding", "rope")),
             max_temporal_positions=int(config_value(model_cfg, training_cfg, cfg, "vit_max_temporal_positions", default_temporal_positions)),
             attention_backend=str(config_value(model_cfg, training_cfg, cfg, "vit_attention_backend", "sdpa")),
+            latent_bound=str(config_value(model_cfg, training_cfg, cfg, "latent_bound", "none")),
+            latent_bound_scale=float(config_value(model_cfg, training_cfg, cfg, "latent_bound_scale", 4.0)),
+            latent_min_logvar=float(config_value(model_cfg, training_cfg, cfg, "latent_min_logvar", -30.0)),
+            latent_max_logvar=float(config_value(model_cfg, training_cfg, cfg, "latent_max_logvar", 10.0)),
         )
     else:
         vae = VideoVAE(**common_kwargs)
@@ -255,14 +263,15 @@ def encode_file(
     autocast_ctx,
     auto_batch_shrink: bool,
     require_even_batch_frames: bool = False,
-) -> np.ndarray:
-    """Encode all frames from one recording, returning latents as float16 numpy.
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode all frames from one recording, returning mean/logvar arrays as float16 numpy.
 
     Uses the VAE's streaming encoder path so causal temporal state is carried
     across chunk boundaries instead of resetting every batch.
     """
     total_frames = frames_np.shape[0]
     latent_chunks: list[np.ndarray] = []
+    logvar_chunks: list[np.ndarray] = []
     encode_state = vae.init_encode_stream_state()
 
     if batch_frames < 1:
@@ -284,16 +293,18 @@ def encode_file(
         chunk = None
         one_hot = None
         mean = None
+        logvar = None
 
         try:
             chunk = torch.from_numpy(frames_np[start:end]).to(device)
             # VAE expects (B, C, T, H, W) — use batch=1 with T=chunk_len
             one_hot = frames_to_one_hot(chunk.unsqueeze(0), num_colors, onehot_dtype)
             with torch.inference_mode(), autocast_ctx:
-                mean, _, next_encode_state = vae.encode_stream(one_hot, encode_state, final=is_final_chunk)
-            # mean shape: (1, latent_ch, T, H', W')
+                mean, logvar, next_encode_state = vae.encode_stream(one_hot, encode_state, final=is_final_chunk)
+            # mean/logvar shape: (1, latent_ch, T, H', W')
             if mean.shape[2] > 0:
                 latent_chunks.append(mean[0].cpu().to(torch.float16).numpy())
+                logvar_chunks.append(logvar[0].cpu().to(torch.float16).numpy())
             encode_state = next_encode_state
             start = end
         except torch.OutOfMemoryError as exc:
@@ -321,10 +332,26 @@ def encode_file(
             effective_batch_frames = next_batch_frames
             torch.cuda.empty_cache()
         finally:
-            del chunk, one_hot, mean
+            del chunk, one_hot, mean, logvar
 
     # Concatenate along temporal axis (dim 1 in (C, T, H', W'))
-    return np.concatenate(latent_chunks, axis=1)
+    return np.concatenate(latent_chunks, axis=1), np.concatenate(logvar_chunks, axis=1)
+
+
+def latent_output_is_complete(path: Path) -> bool:
+    """Return whether an encoded latent file has the current required arrays."""
+    if not path.is_file():
+        return False
+    with np.load(path, mmap_mode="r") as data:
+        return all(name in data.files for name in ("latents", "logvars", "actions"))
+
+
+def shard_paths_for_process(paths: list[Path], *, process_index: int, num_processes: int) -> list[Path]:
+    if num_processes < 1:
+        raise ValueError("num_processes must be >= 1")
+    if process_index < 0 or process_index >= num_processes:
+        raise ValueError(f"process_index must be in [0, {num_processes}), got {process_index}")
+    return paths[process_index::num_processes]
 
 
 def compute_latent_component_stats(
@@ -442,33 +469,48 @@ def main() -> None:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    runtime = create_accelerator_runtime(
+        output_dir=output_dir,
+        mixed_precision=args.mixed_precision,
+        gradient_accumulation_steps=1,
+    )
+    accelerator = runtime.accelerator
+    device = runtime.device
+
+    def log(*objects: object, **kwargs: Any) -> None:
+        if accelerator.is_main_process:
+            console.print(*objects, **kwargs)
+
     latent_config_path = output_dir / "latent_config.json"
     latent_meta = load_json(latent_config_path) if latent_config_path.is_file() else {}
 
     if args.stats_only:
-        latent_npz_files = sorted(p for p in output_dir.iterdir() if p.suffix == ".npz")
-        if not latent_npz_files:
-            raise RuntimeError(f"No latent .npz files found in {output_dir}.")
+        if accelerator.is_main_process:
+            latent_npz_files = sorted(p for p in output_dir.iterdir() if p.suffix == ".npz")
+            if not latent_npz_files:
+                raise RuntimeError(f"No latent .npz files found in {output_dir}.")
 
-        console.print(f"[stats] Computing latent component stats over {len(latent_npz_files)} files...")
-        stats_start = time.time()
-        latent_stats = compute_latent_component_stats(latent_npz_files)
-        stats_path = output_dir / "latent_stats.json"
-        with stats_path.open("w") as f:
-            json.dump(latent_stats, f, indent=2)
-        latent_meta["latent_stats_file"] = stats_path.name
-        latent_meta["latent_stats_path"] = serialize_project_path(stats_path, project_root=PROJECT_ROOT)
-        latent_meta["latent_stats_version"] = int(latent_stats["latent_stats_version"])
-        latent_meta["latent_normalization_scheme"] = str(latent_stats["normalization_scheme"])
-        with latent_config_path.open("w") as f:
-            json.dump(latent_meta, f, indent=2)
-        stats_elapsed = time.time() - stats_start
-        console.print(f"[stats] Wrote {stats_path} in {stats_elapsed:.1f}s")
-        console.print(f"Output: {output_dir}")
+            log(f"[stats] Computing latent component stats over {len(latent_npz_files)} files...")
+            stats_start = time.time()
+            latent_stats = compute_latent_component_stats(latent_npz_files)
+            stats_path = output_dir / "latent_stats.json"
+            with stats_path.open("w") as f:
+                json.dump(latent_stats, f, indent=2)
+            latent_meta["latent_stats_file"] = stats_path.name
+            latent_meta["latent_stats_path"] = serialize_project_path(stats_path, project_root=PROJECT_ROOT)
+            latent_meta["latent_stats_version"] = int(latent_stats["latent_stats_version"])
+            latent_meta["latent_normalization_scheme"] = str(latent_stats["normalization_scheme"])
+            with latent_config_path.open("w") as f:
+                json.dump(latent_meta, f, indent=2)
+            stats_elapsed = time.time() - stats_start
+            log(f"[stats] Wrote {stats_path} in {stats_elapsed:.1f}s")
+            log(f"Output: {output_dir}")
+        accelerator.wait_for_everyone()
         return
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    console.print(f"Using device: {device}")
+    log(f"Using device: {device}")
+    if accelerator.num_processes > 1:
+        log(f"[accelerate] Distributed encoding with {accelerator.num_processes} processes")
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -484,7 +526,7 @@ def main() -> None:
 
     autocast_enabled = args.autocast and device.type == "cuda"
     if autocast_enabled and autocast_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
-        console.print("[autocast] bfloat16 unsupported; falling back to float16.")
+        log("[autocast] bfloat16 unsupported; falling back to float16.")
         autocast_dtype = torch.float16
 
     def make_autocast_ctx():
@@ -500,17 +542,17 @@ def main() -> None:
         raise FileNotFoundError(f"Missing {palette_path}")
     palette_info = load_json(palette_path)
     num_colors = len(palette_info["colors_rgb"])
-    console.print(f"[palette] {num_colors} colors")
+    log(f"[palette] {num_colors} colors")
 
     # Load VAE
     vae_checkpoint = Path(args.video_vae_checkpoint).resolve()
     vae_config = infer_vae_config_path(args)
     vae, vae_summary = load_video_vae(vae_checkpoint, vae_config, num_colors, device)
     if not autocast_enabled and onehot_dtype != torch.float32:
-        console.print("[encode] Non-autocast encoding requires float32 inputs; overriding --onehot-dtype to float32.")
+        log("[encode] Non-autocast encoding requires float32 inputs; overriding --onehot-dtype to float32.")
         onehot_dtype = torch.float32
 
-    console.print(
+    log(
         f"[vae] latent_channels={vae_summary['latent_channels']} "
         f"temporal_downsample={vae_summary['temporal_downsample']}"
     )
@@ -520,22 +562,20 @@ def main() -> None:
         raise ValueError("--min-batch-frames must be even when the VAE uses temporal downsampling")
 
     if device.type == "cuda":
-        console.print(
+        log(
             "[encode] CUDA settings: "
             f"batch_frames={args.batch_frames}, min_batch_frames={args.min_batch_frames}, "
             f"autocast={autocast_enabled}, auto_batch_shrink={not args.no_auto_batch_shrink}"
         )
 
     # Copy metadata files
-    for meta_name in ["palette.json", "palette_distribution.json", "actions.json", "ram_addresses.json"]:
-        src = data_dir / meta_name
-        if src.is_file():
-            shutil.copy2(src, output_dir / meta_name)
+    if accelerator.is_main_process:
+        for meta_name in ["palette.json", "palette_distribution.json", "actions.json", "ram_addresses.json"]:
+            src = data_dir / meta_name
+            if src.is_file():
+                shutil.copy2(src, output_dir / meta_name)
 
-    # Save full VAE config alongside latents for exact reproducibility
     vae_config_full = load_json(vae_config)
-    # Copy the actual config.json used by the VAE
-    shutil.copy2(vae_config, output_dir / "video_vae_config.json")
     latent_meta = {
         "source_data_dir": serialize_project_path(data_dir, project_root=PROJECT_ROOT),
         "video_vae_checkpoint": serialize_project_path(vae_checkpoint, project_root=PROJECT_ROOT),
@@ -548,33 +588,51 @@ def main() -> None:
         "action_downsample": "grouped_frame_actions",
         "latent_stats_version": 2,
         "latent_normalization_scheme": "component_chw_shared_time",
+        "posterior_logvar_key": "logvars",
     }
-    with latent_config_path.open("w") as f:
-        json.dump(latent_meta, f, indent=2)
+    if accelerator.is_main_process:
+        # Save full VAE config alongside latents for exact reproducibility.
+        shutil.copy2(vae_config, output_dir / "video_vae_config.json")
+        with latent_config_path.open("w") as f:
+            json.dump(latent_meta, f, indent=2)
+    accelerator.wait_for_everyone()
 
     # Collect normalized .npz files
-    npz_files = sorted(p for p in data_dir.iterdir() if p.suffix == ".npz")
-    if not npz_files:
+    all_npz_files = sorted(p for p in data_dir.iterdir() if p.suffix == ".npz")
+    if not all_npz_files:
         raise RuntimeError(f"No .npz files found in {data_dir}")
-    console.print(f"Found {len(npz_files)} recordings to encode")
+
+    with np.load(all_npz_files[0], mmap_mode="r") as first_data:
+        first_frames = first_data["frames"]
+        expected_source_frame_height = int(first_frames.shape[1])
+        expected_source_frame_width = int(first_frames.shape[2])
+
+    log(f"Found {len(all_npz_files)} recordings to encode")
 
     # Skip already-encoded files unless --overwrite
     if not args.overwrite:
         to_encode = []
         skipped = 0
-        for p in npz_files:
-            if (output_dir / p.name).is_file():
+        for p in all_npz_files:
+            if latent_output_is_complete(output_dir / p.name):
                 skipped += 1
             else:
                 to_encode.append(p)
         if skipped:
-            console.print(f"Skipping {skipped} already-encoded files (use --overwrite to re-encode)")
-        npz_files = to_encode
+            log(f"Skipping {skipped} already-encoded files (use --overwrite to re-encode)")
+        all_npz_files = to_encode
+
+    npz_files = shard_paths_for_process(
+        all_npz_files,
+        process_index=accelerator.process_index,
+        num_processes=accelerator.num_processes,
+    )
+    log(
+        f"[accelerate] Rank 0 will encode {len(npz_files)} of {len(all_npz_files)} pending files"
+    )
 
     total_frames_encoded = 0
     start_time = time.time()
-    source_frame_height: int | None = None
-    source_frame_width: int | None = None
 
     if npz_files:
         with Progress(
@@ -585,6 +643,7 @@ def main() -> None:
             TimeElapsedColumn(),
             TimeRemainingColumn(),
             TextColumn("{task.fields[status]}"),
+            disable=not accelerator.is_main_process,
             refresh_per_second=2,
         ) as progress:
             task = progress.add_task("Encoding", total=len(npz_files), status="")
@@ -596,13 +655,10 @@ def main() -> None:
 
                 file_height = int(frames.shape[1])
                 file_width = int(frames.shape[2])
-                if source_frame_height is None:
-                    source_frame_height = file_height
-                    source_frame_width = file_width
-                elif (file_height, file_width) != (source_frame_height, source_frame_width):
+                if (file_height, file_width) != (expected_source_frame_height, expected_source_frame_width):
                     raise ValueError(
                         f"{npz_path.name} has frame shape {(file_height, file_width)}; expected "
-                        f"{(source_frame_height, source_frame_width)}"
+                        f"{(expected_source_frame_height, expected_source_frame_width)}"
                     )
 
                 frames = resize_palette_frames(
@@ -614,7 +670,7 @@ def main() -> None:
                 num_frames = frames.shape[0]
                 progress.update(task, status=f"{npz_path.name} ({num_frames} frames)")
 
-                latents = encode_file(
+                latents, logvars = encode_file(
                     vae,
                     frames,
                     num_colors=num_colors,
@@ -635,6 +691,7 @@ def main() -> None:
                 np.savez_compressed(
                     out_path,
                     latents=latents,
+                    logvars=logvars,
                     actions=latent_actions,
                 )
 
@@ -644,12 +701,32 @@ def main() -> None:
                 progress.update(task, advance=1, status=f"{fps:.0f} frames/s total")
 
         elapsed = time.time() - start_time
-        console.print(
-            f"Done. Encoded {total_frames_encoded:,} frames from {len(npz_files)} files "
-            f"in {elapsed:.1f}s ({total_frames_encoded / max(elapsed, 1e-6):.0f} frames/s)"
+        local_summary = torch.tensor(
+            [total_frames_encoded, len(npz_files)],
+            dtype=torch.long,
+            device=device,
         )
+        global_summary = accelerator.reduce(local_summary, reduction="sum")
+        if accelerator.is_main_process:
+            global_frames = int(global_summary[0].item())
+            global_files = int(global_summary[1].item())
+            console.print(
+                f"Done. Encoded {global_frames:,} frames from {global_files} files "
+                f"in {elapsed:.1f}s ({global_frames / max(elapsed, 1e-6):.0f} frames/s aggregate)"
+            )
     else:
-        console.print("No new files to encode; recomputing latent stats from existing outputs.")
+        local_summary = torch.zeros(2, dtype=torch.long, device=device)
+        accelerator.reduce(local_summary, reduction="sum")
+        if all_npz_files:
+            log("No files assigned to rank 0; waiting for other ranks before stats.")
+        else:
+            log("No new files to encode; recomputing latent stats from existing outputs.")
+
+    accelerator.wait_for_everyone()
+
+    if not accelerator.is_main_process:
+        accelerator.wait_for_everyone()
+        return
 
     latent_npz_files = sorted(p for p in output_dir.iterdir() if p.suffix == ".npz")
     if not latent_npz_files:
@@ -670,11 +747,12 @@ def main() -> None:
     latent_meta["latent_normalization_scheme"] = str(latent_stats["normalization_scheme"])
     latent_meta["frame_height"] = int(args.frame_size)
     latent_meta["frame_width"] = int(args.frame_size)
-    latent_meta["source_frame_height"] = int(source_frame_height or latent_meta.get("source_frame_height", args.frame_size))
-    latent_meta["source_frame_width"] = int(source_frame_width or latent_meta.get("source_frame_width", args.frame_size))
+    latent_meta["source_frame_height"] = int(expected_source_frame_height)
+    latent_meta["source_frame_width"] = int(expected_source_frame_width)
     latent_meta["latent_channels"] = int(latent_stats["latent_shape"]["channels"])
     latent_meta["latent_height"] = int(latent_stats["latent_shape"]["height"])
     latent_meta["latent_width"] = int(latent_stats["latent_shape"]["width"])
+    latent_meta["posterior_logvar_key"] = "logvars"
     with latent_config_path.open("w") as f:
         json.dump(latent_meta, f, indent=2)
 
@@ -686,6 +764,7 @@ def main() -> None:
     console.print(f"Wrote {idx_path}")
 
     console.print(f"Output: {output_dir}")
+    accelerator.wait_for_everyone()
 
 
 if __name__ == "__main__":
